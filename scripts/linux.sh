@@ -3,7 +3,12 @@ set -euo pipefail
 work=build/native-linux
 mkdir -p dist
 cache="$HOME/vlua/cache"
-if [[ -n "${DITHER_VM_QT:-}" ]]; then
+if [[ ${DITHER_VM_QT:-} == aarch64 ]]; then
+  export CMAKE_PREFIX_PATH="$HOME/dstools/sdk"
+  export QMAKE="$CMAKE_PREFIX_PATH/bin/qmake"
+  export APPIMAGE_RUNTIME="$HOME/dstools/type2-runtime"
+  export PATH="$HOME/dstools:$CMAKE_PREFIX_PATH/bin:$PATH"
+elif [[ -n "${DITHER_VM_QT:-}" ]]; then
   qt=$(find "$cache/sdk" -path '*/qt-linux-*/*/gcc_64/bin/qmake' | sort -V | tail -1)
   export QMAKE="$qt" CMAKE_PREFIX_PATH="${qt%/bin/qmake}"
   export PATH="$cache/tools/appimage:$CMAKE_PREFIX_PATH/bin:$PATH"

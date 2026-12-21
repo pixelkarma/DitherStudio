@@ -85,6 +85,7 @@
 !/previews/windows/provider.def
 !/previews/windows/register.ps1
 !/release-macos.py
+!/scripts/arm-tools.sh
 !/scripts/check.py
 !/scripts/linux-files.txt
 !/scripts/linux-vm.sh

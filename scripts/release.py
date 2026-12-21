@@ -36,7 +36,8 @@ def packages(version):
     prefix = f"DitherStudio-{version}"
     return {
         f"{prefix}-notarized.zip": f"{prefix}-macos-{platform.machine()}.zip",
-        **{"DitherStudio-linux-x86_64" + suffix: prefix + "-linux-x86_64" + suffix
+        **{f"DitherStudio-linux-{arch}{suffix}": f"{prefix}-linux-{arch}{suffix}"
+           for arch in ("x86_64", "aarch64")
            for suffix in ("", ".tar.gz", ".AppImage")}
     }
 
