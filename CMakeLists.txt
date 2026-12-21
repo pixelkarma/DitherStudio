@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(DitherStudio VERSION 0.1.0 LANGUAGES CXX)
+project(DitherStudio VERSION 0.1.1 LANGUAGES CXX)
 math(EXPR DITHER_BUILD_NUMBER "${PROJECT_VERSION_PATCH} + 1")
 set(CMAKE_CXX_STANDARD 20)
 find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Concurrent)
