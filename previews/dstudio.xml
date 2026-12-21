@@ -1,0 +1,7 @@
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+ <mime-type type="application/x-ditherstudio">
+  <comment>DitherStudio project</comment>
+  <glob pattern="*.dstudio"/>
+  <magic priority="60"><match type="string" value="DST2" offset="0"/></magic>
+ </mime-type>
+</mime-info>

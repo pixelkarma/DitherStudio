@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=dstudio-thumbnailer
+Exec=dstudio-thumbnailer %i %o %s
+MimeType=application/x-ditherstudio;

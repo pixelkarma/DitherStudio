@@ -1,0 +1,13 @@
+DitherStudio uses dynamically linked Qt 6.12.1 (Qt Core, Gui, Widgets,
+Concurrent, DBus and plugins) by The Qt Company Ltd. and contributors under
+the GNU Lesser General Public License version 3. See the accompanying LGPL
+and GPL texts and Qt's SPDX inventory for component and copyright details.
+
+Qt source archive
+https://download.qt.io/archive/qt/6.12/6.12.1/submodules/
+
+The macOS bundle stores libraries in Contents/Frameworks and plugins in
+Contents/PlugIns. You may replace them with interface-compatible builds.
+After modifying a local copy, sign it locally using
+codesign --force --deep --sign - DitherStudio.app
+Linux builds link against the system libraries.

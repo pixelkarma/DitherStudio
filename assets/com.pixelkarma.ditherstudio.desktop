@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DitherStudio
+Comment=Prepare and dither monochrome images
+Exec=DitherStudio %F
+Icon=com.pixelkarma.ditherstudio
+Terminal=false
+Categories=Graphics;RasterGraphics;
+X-Author=pixelkarma
+MimeType=application/x-ditherstudio;

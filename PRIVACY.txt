@@ -1,0 +1,15 @@
+DitherStudio privacy statement
+
+DitherStudio does not use AI. It processes images locally on your computer
+using conventional image processing and dithering algorithms.
+
+DitherStudio does not upload your images or edits, collect analytics, or
+send telemetry. It requires no account or internet connection. Preferences,
+favorites, recent project paths and presets are stored locally. Editable projects include the
+imported image, your corrections and a preview of the finished image.
+Your operating system may cache thumbnails. Clear List in Recent Projects
+removes the app’s recent paths, leaving system caches unchanged.
+
+If you copy an image to the clipboard or save it in a synced folder, your
+operating system or sync provider may share it according to your settings.
+Opening pixelkarma.com launches your browser.

@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.21)
+project(StudioThumbnail LANGUAGES CXX)
+add_library(StudioThumbnail SHARED provider.cpp provider.def)
+target_compile_features(StudioThumbnail PRIVATE cxx_std_20)
+target_link_libraries(StudioThumbnail PRIVATE windowscodecs ole32 gdi32 runtimeobject)
+install(TARGETS StudioThumbnail RUNTIME DESTINATION bin)
+install(FILES register.ps1 DESTINATION bin)

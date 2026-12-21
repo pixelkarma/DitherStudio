@@ -26,11 +26,19 @@ On macOS the default builds the native Mac architecture and x86-64 Linux. It req
 - On a Linux host the default builds for that host. For AppImage output provide linuxdeploy, linuxdeploy-plugin-qt and appimagetool on PATH and set APPIMAGE_RUNTIME to a matching local type 2 runtime. Set QMAKE to the Qt 6 qmake path if needed.
 - `--doctor` checks the source list and host tools without starting a guest. Each build runs the workflow tests. Failed builds may leave earlier files in dist/, so check the exit status before distributing anything.
 
+## GitHub Releases
+
+Run `./build_all.sh --release --dry-run` on the Mac to check the destination, access, patch version and asset names. Before publishing, review the working tree. The release command includes all approved files, including uncommitted changes. Run it on main synced with pixelkarma/DitherStudio using authenticated Git and GitHub CLI.
+
+`./build_all.sh --release` increments only the 0.1.x patch, builds a fresh source snapshot, notarizes the Mac ZIP through Apple, and tests the Linux executable and AppImage. It commits the approved source and version, pushes main and the matching v0.1.x tag together, then publishes a GitHub Release with the notarized Mac ZIP, Linux executable, installation archive, AppImage and SHA256SUMS. The versioned packages stay under dist/. Ordinary builds keep the existing version.
+
+If the push or upload fails after the release commit, run `./build_all.sh --release --resume` from that commit. It checks local checksums and reuses the same tag and assets. It can finish an existing draft.
+
 ## Source hygiene
 
 The Git ignore file lists individual approved files. Add new sources explicitly, including the Linux file list when needed. Keep signing material, private configuration, project samples, models and VM disks outside the checkout. Build and distribution trees are ignored. The build checks approved files for unexpected binary data, symlinks and common secret patterns.
 
-Once this folder is a Git repository, run `git config --local core.hooksPath .githooks` in each checkout. The pre-commit hook checks the index, including forced additions. Run `python3 scripts/check.py --staged` to check it manually. Review staged changes before publishing. Pattern checks cannot identify every credential.
+Run `./scripts/check.py` to check the working files or `./scripts/check.py --staged` to check the Git index, including forced additions. The automated build runs the working-file check. Git commits do not run it automatically. Review staged changes before publishing. Pattern checks cannot identify every credential.
 
 ## Editing
 

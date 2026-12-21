@@ -1,0 +1,76 @@
+cmake_minimum_required(VERSION 3.21)
+project(DitherStudio VERSION 0.1.0 LANGUAGES CXX)
+math(EXPR DITHER_BUILD_NUMBER "${PROJECT_VERSION_PATCH} + 1")
+set(CMAKE_CXX_STANDARD 20)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Concurrent)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WebP REQUIRED IMPORTED_TARGET libwebp)
+add_executable(DitherStudio MACOSX_BUNDLE main.cpp engine.cpp)
+target_link_libraries(DitherStudio PRIVATE Qt6::Widgets Qt6::Concurrent PkgConfig::WebP)
+enable_testing()
+add_test(NAME workflow COMMAND DitherStudio -platform offscreen --test)
+install(TARGETS DitherStudio BUNDLE DESTINATION . RUNTIME DESTINATION bin)
+set_target_properties(DitherStudio PROPERTIES
+    MACOSX_BUNDLE_GUI_IDENTIFIER "com.pixelkarma.ditherstudio"
+    MACOSX_BUNDLE_BUNDLE_NAME "DitherStudio"
+    MACOSX_BUNDLE_COPYRIGHT "pixelkarma — The Unlicense"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${DITHER_BUILD_NUMBER}")
+
+target_compile_definitions(DitherStudio PRIVATE DITHER_VERSION="${PROJECT_VERSION}")
+qt_add_resources(DitherStudio appicon PREFIX "/" FILES assets/DitherStudio.png)
+if(APPLE)
+    target_sources(DitherStudio PRIVATE assets/DitherStudio.icns)
+    set_source_files_properties(assets/DitherStudio.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    set_target_properties(DitherStudio PROPERTIES MACOSX_BUNDLE_ICON_FILE DitherStudio.icns)
+elseif(UNIX)
+    install(FILES assets/com.pixelkarma.ditherstudio.desktop DESTINATION share/applications)
+    install(FILES assets/DitherStudio.png DESTINATION share/icons/hicolor/1024x1024/apps RENAME com.pixelkarma.ditherstudio.png)
+endif()
+
+qt_add_resources(DitherStudio disclosures PREFIX "/" FILES LICENSE PRIVACY.txt)
+file(STRINGS scripts/linux-files.txt disclosures REGEX "^notices/")
+if(APPLE)
+    foreach(item IN ITEMS LICENSE PRIVACY.txt ${disclosures})
+        get_filename_component(folder "${item}" DIRECTORY)
+        target_sources(DitherStudio PRIVATE "${item}")
+        set_source_files_properties("${item}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/${folder}")
+    endforeach()
+else()
+    install(FILES LICENSE PRIVACY.txt DESTINATION share/DitherStudio)
+    foreach(item IN LISTS disclosures)
+        get_filename_component(folder "${item}" DIRECTORY)
+        install(FILES "${item}" DESTINATION "share/DitherStudio/${folder}")
+    endforeach()
+endif()
+
+if(UNIX AND NOT APPLE)
+    add_executable(dstudio-thumbnailer previews/linux.cpp)
+    target_link_libraries(dstudio-thumbnailer PRIVATE Qt6::Gui)
+    install(TARGETS dstudio-thumbnailer RUNTIME DESTINATION bin)
+    install(FILES previews/dstudio.xml DESTINATION share/mime/packages)
+    install(FILES previews/dstudio.thumbnailer DESTINATION share/thumbnailers)
+endif()
+
+if(APPLE)
+    enable_language(OBJCXX)
+    set_target_properties(DitherStudio PROPERTIES MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/previews/App.plist.in")
+    foreach(ext StudioThumbnail StudioPreview)
+        add_executable(${ext} MACOSX_BUNDLE previews/mac.mm)
+        set_target_properties(${ext} PROPERTIES BUNDLE_EXTENSION appex
+            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/previews/${ext}.plist.in")
+        target_compile_options(${ext} PRIVATE -fobjc-arc -fapplication-extension -mmacosx-version-min=12.0)
+        target_link_options(${ext} PRIVATE -Wl,-e,_NSExtensionMain -fapplication-extension -mmacosx-version-min=12.0)
+        target_link_libraries(${ext} PRIVATE "-framework AppKit" "-framework QuickLookThumbnailing" "-framework QuickLookUI" "-framework UniformTypeIdentifiers" "-framework Foundation")
+        add_custom_target(embed${ext}
+            COMMAND codesign --force --sign - --entitlements "${CMAKE_CURRENT_SOURCE_DIR}/previews/sandbox.entitlements" "$<TARGET_BUNDLE_DIR:${ext}>"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "$<TARGET_BUNDLE_DIR:${ext}>" "$<TARGET_BUNDLE_DIR:DitherStudio>/Contents/PlugIns/${ext}.appex"
+            DEPENDS ${ext} VERBATIM)
+        add_dependencies(DitherStudio embed${ext})
+    endforeach()
+    target_compile_definitions(StudioThumbnail PRIVATE THUMBNAIL)
+endif()
+
+if(WIN32 AND MSVC)
+    add_subdirectory(previews/windows)
+endif()
