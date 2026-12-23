@@ -2,89 +2,138 @@
 #include "engine.h"
 #include <QtWidgets>
 
-class CanvasLegend : public QWidget {
-  QPoint grabOffset;
-  QLabel *labels[9];
-  void keepInside() {
-    move(qBound(0, x(), qMax(0, parentWidget()->width() - width())),
-         qBound(0, y(), qMax(0, parentWidget()->height() - height())));
+class NewDocumentDialog : public QDialog {
+  QSettings &settings;
+  QListWidget *presets = new QListWidget;
+  QSpinBox *w = new QSpinBox, *h = new QSpinBox;
+  QPushButton *add = new QPushButton("＋ Add Size");
+  QPushButton *remove = new QPushButton("−");
+  QPushButton *create = new QPushButton("Create");
+  QLabel *warning = new QLabel("Maximum size is 64 megapixels.");
+  int builtins = 0;
+
+  static bool valid(QSize size) {
+    return !size.isEmpty() && size.width() <= 32000 && size.height() <= 32000 &&
+           qint64(size.width()) * size.height() <= 64000000;
+  }
+  void append(QSize size) {
+    auto item = new QListWidgetItem(
+        QString("%1 × %2").arg(size.width()).arg(size.height()), presets);
+    item->setData(Qt::UserRole, size);
+  }
+  void saveSizes() {
+    QVariantList sizes;
+    for (int i = builtins; i < presets->count(); ++i)
+      sizes << presets->item(i)->data(Qt::UserRole);
+    settings.setValue("canvasSizes", sizes);
+  }
+  void sync() {
+    auto size = dimensions();
+    int match = -1;
+    for (int i = 0; i < presets->count(); ++i)
+      if (presets->item(i)->data(Qt::UserRole).toSize() == size) {
+        match = i;
+        break;
+      }
+    QSignalBlocker block(presets);
+    presets->setCurrentRow(match);
+    add->setEnabled(valid(size) && match < 0);
+    remove->setEnabled(match >= builtins);
+    create->setEnabled(valid(size));
+    warning->setVisible(!valid(size));
+  }
+  void setDimensions(QSize size) {
+    QSignalBlocker block(w);
+    QSignalBlocker blockHeight(h);
+    w->setValue(size.width());
+    h->setValue(size.height());
+    sync();
   }
 
 public:
-  QToolButton *closeButton = new QToolButton;
-  explicit CanvasLegend(QWidget *canvas) : QWidget(canvas) {
-    hide();
-    setCursor(Qt::SizeAllCursor);
-    setStyleSheet("QLabel,QToolButton{color:white;background:transparent;} "
-                  "QToolButton:hover{background:rgba(255,255,255,45);}");
-    auto grid = new QGridLayout(this);
-    grid->setContentsMargins(12, 7, 10, 12);
-    grid->setVerticalSpacing(5);
-    grid->addWidget(new QLabel("<b>Edit legend</b>"), 0, 0, 1, 2);
-    closeButton->setText("×");
-    closeButton->setAccessibleName("Close legend");
-    closeButton->setCursor(Qt::PointingHandCursor);
-    closeButton->setFixedSize(24, 24);
-    grid->addWidget(closeButton, 0, 2);
-    QStringList names = {"Earlier edits · before",
-                         "Earlier edits · after",
-                         "Brush",
-                         {},
-                         {}, // Old brush and sample IDs are displayed as Brush.
-                         "Clone",
-                         "Smooth",
-                         "Match Tone","Paint Bucket"};
-    for (int i = 0; i < names.size(); i++) {
-      if (names[i].isEmpty())
-        continue;
-      auto label = labels[i] = new QLabel(names[i]);
-      QPixmap dot(12, 12);
-      dot.fill(editColors[i]);
-      auto swatch = new QLabel;
-      swatch->setPixmap(dot);
-      grid->addWidget(swatch, i + 1, 0);
-      grid->addWidget(label, i + 1, 1, 1, 2);
+  QSize dimensions() const { return {w->value(), h->value()}; }
+  NewDocumentDialog(QWidget *parent, QSettings &store)
+      : QDialog(parent), settings(store) {
+    setWindowTitle("New Document");
+    auto layout = new QHBoxLayout(this);
+    layout->setSpacing(20);
+    auto left = new QVBoxLayout;
+    layout->addLayout(left);
+    left->addWidget(new QLabel("Presets"));
+    presets->setFixedWidth(164);
+    presets->setStyleSheet("QListWidget::item {padding: 5px 8px;}");
+    left->addWidget(presets);
+    for (QSize size : {QSize(256, 256), QSize(512, 512), QSize(1024, 1024),
+                       QSize(2048, 2048), QSize(1280, 720), QSize(1920, 1080),
+                       QSize(1080, 1920), QSize(3840, 2160)})
+      append(size);
+    builtins = presets->count();
+    for (const auto &entry : settings.value("canvasSizes").toList())
+      if (valid(entry.toSize()))
+        append(entry.toSize());
+    auto edit = new QHBoxLayout;
+    left->addLayout(edit);
+    remove->setToolTip("Remove saved size");
+    remove->setAccessibleName("Remove saved size");
+    remove->setFixedWidth(32);
+    edit->addWidget(add);
+    edit->addWidget(remove);
+    auto right = new QVBoxLayout;
+    layout->addLayout(right);
+    auto form = new QFormLayout;
+    right->addLayout(form);
+    form->addRow("&Width", w);
+    form->addRow("&Height", h);
+    for (auto field : {w, h}) {
+      field->setRange(1, 32000);
+      field->setSuffix(" px");
+      field->setMinimumWidth(145);
+      connect(field, &QSpinBox::valueChanged, this, [this] { sync(); });
     }
-    canvas->installEventFilter(this);
-    move(14, 14);
-  }
-  void refresh(const Frame &f) {
-    for (int i = 0; i < 2; i++) {
-      labels[i]->setVisible(f.legacy[i]);
-      static_cast<QGridLayout *>(layout())
-          ->itemAtPosition(i + 1, 0)
-          ->widget()
-          ->setVisible(f.legacy[i]);
+    right->addWidget(warning);
+    auto image = QApplication::clipboard()->image();
+    if (!image.isNull()) {
+      image.setDevicePixelRatio(1);
+      auto use = new QPushButton("Use Clipboard Dimensions");
+      use->setIcon(QPixmap::fromImage(image.scaled(
+          60, 48, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+      use->setIconSize({60, 48});
+      use->setEnabled(valid(image.size()));
+      use->setToolTip(QString("%1 × %2 px").arg(image.width()).arg(image.height()));
+      connect(use, &QPushButton::clicked, this,
+              [this, size = image.size()] { setDimensions(size); });
+      right->addWidget(use);
     }
-    adjustSize();
-    keepInside();
+    right->addStretch();
+    auto buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    buttons->addButton(create, QDialogButtonBox::AcceptRole);
+    right->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(presets, &QListWidget::currentItemChanged, this,
+            [this](QListWidgetItem *item) {
+              if (item)
+                setDimensions(item->data(Qt::UserRole).toSize());
+            });
+    connect(add, &QPushButton::clicked, this, [this] {
+      append(dimensions());
+      saveSizes();
+      sync();
+      presets->scrollToBottom();
+    });
+    connect(remove, &QPushButton::clicked, this, [this] {
+      QSignalBlocker block(presets);
+      delete presets->takeItem(presets->currentRow());
+      saveSizes();
+      sync();
+    });
+    for (auto button : findChildren<QPushButton *>())
+      button->setAutoDefault(false);
+    create->setDefault(true);
+    setDimensions({1024, 1024});
+    w->setFocus();
+    w->selectAll();
   }
-
-protected:
-  void paintEvent(QPaintEvent *) override {
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.setPen(Qt::NoPen);
-    p.setBrush(QColor(0, 0, 0, 204));
-    p.drawRoundedRect(rect(), 6, 6);
-  }
-  bool eventFilter(QObject *obj, QEvent *e) override {
-    if (e->type() == QEvent::Resize)
-      keepInside();
-    return QWidget::eventFilter(obj, e);
-  }
-  void mousePressEvent(QMouseEvent *e) override {
-    grabOffset = e->position().toPoint();
-    e->accept();
-  }
-  void mouseMoveEvent(QMouseEvent *e) override {
-    if (e->buttons() & Qt::LeftButton) {
-      move(pos() + e->position().toPoint() - grabOffset);
-      keepInside();
-    }
-  }
-  void mouseDoubleClickEvent(QMouseEvent *e) override { e->accept(); }
-  void wheelEvent(QWheelEvent *e) override { e->accept(); }
 };
 
 // Both tabs edit the same spin boxes, including their undo and preset behavior.

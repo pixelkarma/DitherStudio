@@ -7,7 +7,11 @@
 #include <webp/decode.h>
 #include <webp/encode.h>
 using namespace std;
-void upgradePixelation(Map &p) {
+void upgradeSettings(Map &p) {
+  // Preserve the old inversion setting with the existing output endpoints.
+  if (p.take("Invert").toBool())
+    for (auto key : {"Low", "High"})
+      p[key] = 255 - p.value(key).toInt();
   // Old projects specified whole blocks. Two pixels is the new maximum.
   if (!p.contains("PixelationPercent"))
     p["PixelationPercent"] = p.take("Pixelation").toInt() > 1 ? 100 : 0;
@@ -23,7 +27,6 @@ Map defaults() {
           {"Gamma", 100},
           {"Low", 0},
           {"High", 255},
-          {"Invert", 0},
           {"Median", 0},
           {"Smooth", 0},
           {"Edge", 0},
@@ -39,50 +42,29 @@ Map defaults() {
           {"Ink", QColor(Qt::black)},
           {"Paper", QColor(Qt::white)}};
 }
-struct EditSwitch : QCheckBox {
-  explicit EditSwitch(const QString &label) : QCheckBox(label) {
-    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-  }
-  QSize sizeHint() const override {
-    return {fontMetrics().horizontalAdvance(text()) + 48,
-            max(26, fontMetrics().height() + 6)};
-  }
-  bool hitButton(const QPoint &p) const override { return rect().contains(p); }
-  void paintEvent(QPaintEvent *) override {
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing);
-    int y = height() / 2;
-    p.setPen(hasFocus() ? QPen(Qt::white) : QPen(Qt::NoPen));
-    p.setBrush(isChecked() ? QColor("#428bd1")
-                           : QColor(underMouse() ? "#727272" : "#555555"));
-    p.drawRoundedRect(QRectF(6, y - 8, 28, 16), 8, 8);
-    p.setPen(Qt::NoPen);
-    p.setBrush(Qt::white);
-    p.drawEllipse(QPointF(isChecked() ? 26 : 14, y), 6, 6);
-    p.setPen(palette().windowText().color());
-    p.drawText(rect().adjusted(40, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter,
-               text());
-  }
-};
 struct Canvas : QWidget {
   Doc d;
   Frame f;
   double zoom = 1;
-  bool fit = true, drag = false, pan = false, peek = false, marks = false,
-       spots = false;
+  bool fit = true, drag = false, pan = false, peek = false;
   QPointF offset, start, last, mouse, anchor, delta;
   QRect selection;
-  int view = 2, tool = 0, stage = 0, diameter = 24, opacity = 100;
-  // Keep the grayscale choice separate from the final ink/paper bit.
-  int brushGray = 255, brushBit = 255;
-  int brushSteps() const {
-    return stage ? 2 : clamp(d.p.value("Tones", 256).toInt(), 2, 256);
+  int view = 2, tool = 0, diameter = 24, opacity = 100;
+  static constexpr int Pencil = 2, Paintbrush = 3, Eraser = 7;
+  bool eraseAll = false;
+  int feather = 60;
+  bool paintsColor() const { return tool == Pencil || tool == Paintbrush || tool == Bucket; }
+  int brushGray = 0, backgroundGray = 255;
+  int &paintColor(bool background) {
+    return background ? backgroundGray : brushGray;
   }
-  int brushValue() const {
-    if (stage)
-      return brushBit;
+  int brushSteps() const {
+    return clamp(d.p.value("Tones", 256).toInt(), 2, 256);
+  }
+  int brushValue(bool background = false) const {
+    int gray = background ? backgroundGray : brushGray;
     int steps = brushSteps() - 1;
-    return qRound(qRound(brushGray * steps / 255.) * 255. / steps);
+    return qRound(qRound(gray * steps / 255.) * 255. / steps);
   }
   enum Shape { Circle, Square, Triangle };
   Shape shape = Circle;
@@ -131,19 +113,18 @@ struct Canvas : QWidget {
       return false;
     }
     auto hit = brushPixel();
-    if (!sampleImage().rect().contains(hit))
+    if (!f.adjusted.rect().contains(hit))
       return false;
-    if (sampleImage().rect().contains(hit + step)) {
+    if (f.adjusted.rect().contains(hit + step)) {
       sampleOffset += step;
       update();
     }
     return true;
   }
-  const QImage &sampleImage() const { return stage ? f.result : f.adjusted; }
   // Zoom and sampling share the same pixels, independent of overlays and
   // display scaling.
   void drawLoupe(QPainter &p) const {
-    const auto &image = sampleImage();
+    const auto &image = f.adjusted;
     const auto hit = brushPixel();
     if (image.size() != d.size || !image.rect().contains(hit))
       return;
@@ -179,28 +160,268 @@ struct Canvas : QWidget {
     p.setPen(QPen(QColor("#5fc6ff"), 2));
     p.drawRect(center);
     p.setPen(Qt::white);
-    QString label =
-        stage ? (image.pixelIndex(hit) ? "Paper" : "Ink")
-              : QString("Gray %1").arg(image.constScanLine(hit.y())[hit.x()]);
+    QString label = QString("Gray %1").arg(image.constScanLine(hit.y())[hit.x()]);
     p.drawText(QRect(grid + QPoint(0, side), QSize(side, 24)), Qt::AlignCenter,
                label);
     p.restore();
   }
   bool anchored = false;
-  double aspect = 0;
   QRect initialCrop;
   int handle = -1;
+  static constexpr int rotationHandle = 9;
+  double angle = 0, initialAngle = 0;
+  QTransform cropRotation() const {
+    if (!angle)
+      return {};
+    const QRectF box(selection);
+    const auto center = box.center();
+    QTransform rotation;
+    rotation.rotate(angle);
+    // In image coordinates the rotated crop must fit on both axes.
+    const auto bounds = rotation.inverted().mapRect(box).size();
+    const double scale = max({1., bounds.width() / d.size.width(),
+                              bounds.height() / d.size.height()});
+    auto pivot = [scale](double pos, double span, double extent) {
+      double margin = min(span / scale, extent) / 2;
+      return clamp(pos, margin, extent - margin);
+    };
+    double x = pivot(center.x(), bounds.width(), d.size.width());
+    double y = pivot(center.y(), bounds.height(), d.size.height());
+    return QTransform::fromTranslate(-x, -y) * rotation *
+           QTransform::fromScale(scale, scale) *
+           QTransform::fromTranslate(center.x(), center.y());
+  }
+  static constexpr int Marquee = 10, Transform = 11, Move = 12;
+  QPoint moveOffset, renderedOffset;
+  Frame moveFrame;
+  QFutureWatcher<Frame> moveWorker;
+  bool moveBusy = false;
+  int moveGeneration = 0;
+  // Keep at most one composite in flight. Skip intermediate pointer positions.
+  void previewMove() {
+    if (moveBusy || moveOffset.isNull() || renderedOffset == moveOffset)
+      return;
+    auto region = marquee.isEmpty() ? QPainterPath() : selectedPixels();
+    if (!marquee.isEmpty() && region.isEmpty())
+      return;
+    moveBusy = true;
+    auto offset = moveOffset;
+    connect(&moveWorker, &QFutureWatcher<Frame>::finished, this,
+            [this, offset, generation = moveGeneration] {
+      moveBusy = false;
+      auto frame = moveWorker.future().takeResult();
+      if (generation == moveGeneration && !moveOffset.isNull()) {
+        moveFrame = std::move(frame);
+        renderedOffset = offset;
+        update();
+      }
+      previewMove();
+    }, Qt::SingleShotConnection);
+    moveWorker.setFuture(QtConcurrent::run([doc = d, region, offset]() mutable {
+      doc.ensureLayers();
+      auto shift = QTransform::fromTranslate(offset.x(), offset.y());
+      if (!doc.layers[doc.selected].transformContent(doc.transform(), shift, region))
+        return Frame{};
+      return ::render(doc);
+    }));
+  }
+  function<bool(QPoint)> commitMove;
+  void cancelMove() {
+    if (tool == Move && drag && !pan) {
+      drag = false;
+      ++moveGeneration;
+      moveOffset = renderedOffset = {};
+      moveFrame = {};
+      update();
+    }
+  }
+  bool painting() const { return tool >= Pencil && tool <= Bucket; }
+  void updateToolCursor() {
+    if (sampling || picking)
+      setCursor(Qt::CrossCursor);
+    else if (onDivider(mouse))
+      setCursor(Qt::SplitHCursor);
+    else if (painting() && tool != Bucket && !d.src.isNull() && (tool != 5 || anchored))
+      setCursor(Qt::BlankCursor);
+    else
+      setCursor(tool == Move ? Qt::SizeAllCursor : tool ? Qt::CrossCursor : Qt::OpenHandCursor);
+  }
+  QRect marquee, transformStart;
+  double marqueeAngle = 0;
+  struct Placement {
+    QRect rect;
+    double degrees = 0;
+  };
+  QList<Placement> localUndo, localRedo;
+  void transformHistory(bool forward) {
+    auto &from = forward ? localRedo : localUndo;
+    auto &to = forward ? localUndo : localRedo;
+    if (from.isEmpty())
+      return;
+    drag = false;
+    to.append(Placement{selection, angle});
+    auto state = from.takeLast();
+    selection = state.rect;
+    angle = state.degrees;
+    update();
+  }
+  void clearMarquee() {
+    marquee = {};
+    marqueeAngle = 0;
+    if (tool == Marquee) {
+      selection = {};
+      angle = 0;
+    }
+  }
+  static QTransform rotationAround(QRect rect, double degrees) {
+    auto center = QRectF(rect).center();
+    QTransform t;
+    t.translate(center.x(), center.y());
+    t.rotate(degrees);
+    t.translate(-center.x(), -center.y());
+    return t;
+  }
+  QTransform boxRotation() const {
+    return tool == Transform || tool == Marquee
+               ? rotationAround(selection, angle) : QTransform();
+  }
+  QPainterPath marqueePath() const {
+    QPainterPath path;
+    path.addRect(QRectF(marquee));
+    return rotationAround(marquee, marqueeAngle).map(path);
+  }
+  QPainterPath selectedPixels() const {
+    QPainterPath canvas;
+    canvas.addRect(QRectF(QPointF(), d.size));
+    return marquee.isEmpty() ? canvas : canvas.intersected(marqueePath());
+  }
+  QTransform movement() const {
+    if (transformStart.isEmpty() ||
+        (selection == transformStart && angle == marqueeAngle))
+      return {};
+    // The initial marquee rotation describes the selection, not a pixel edit.
+    return rotationAround(transformStart, -marqueeAngle) *
+           QTransform::fromTranslate(-transformStart.x(), -transformStart.y()) *
+           QTransform::fromScale(double(selection.width()) / transformStart.width(),
+                                 double(selection.height()) / transformStart.height()) *
+           QTransform::fromTranslate(selection.x(), selection.y()) * boxRotation();
+  }
+  bool beginTransform() {
+    if (d.src.isNull())
+      return false;
+    auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(d.selected);
+    if (!layer.visible || !layer.opacity)
+      return false;
+    auto content = layer.bounds(d.transform());
+    if (content.isEmpty() ||
+        (!marquee.isEmpty() && !selectedPixels().intersects(QRectF(content))))
+      return false;
+    transformStart = selection = marquee.isEmpty() ? content : marquee;
+    angle = marqueeAngle;
+    picking = 0;
+    return true;
+  }
+  void previewTransform(QPainter &p, QRectF box, const QTransform &matrix) const {
+    p.save();
+    p.setClipRect(box);
+    p.fillRect(box, Qt::white);
+    auto view = d.transform();
+    for (int i = 0; i < max(1, int(d.layers.size())); ++i) {
+      auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(i);
+      if (!layer.visible || !layer.opacity)
+        continue;
+      auto draw = [&](QPainter &q) {
+        if (i != d.selected) {
+          layer.draw(q, view, true);
+          return;
+        }
+        if (!marquee.isEmpty()) {
+          q.save();
+          QPainterPath canvas;
+          canvas.addRect(box);
+          q.setClipPath(canvas.subtracted(selectedPixels()), Qt::IntersectClip);
+          layer.draw(q, view, true);
+          q.restore();
+        }
+        q.save();
+        q.setTransform(matrix, true);
+        if (!marquee.isEmpty())
+          q.setClipPath(selectedPixels(), Qt::IntersectClip);
+        layer.draw(q, view, true);
+        q.restore();
+      };
+      p.setOpacity(layer.opacity / 100.);
+      if (layer.opacity == 100 && layer.tone.target == ToneAlpha::Off) {
+        draw(p);
+      } else {
+        // Isolate the layer at viewport resolution so overlapping image and
+        // paint pixels receive the same opacity as the committed composite.
+        QImage buffer(size(), QImage::Format_ARGB32_Premultiplied);
+        buffer.fill(0);
+        QPainter group(&buffer);
+        group.setTransform(p.transform());
+        draw(group);
+        group.end();
+        layer.tone.apply(buffer);
+        p.save();
+        p.resetTransform();
+        p.drawImage(0, 0, buffer);
+        p.restore();
+      }
+    }
+    p.restore();
+  }
+  void adjustTransform(bool proportional) {
+    if (handle == rotationHandle) {
+      adjustCrop();
+      return;
+    }
+    auto delta = (mouse - start) / zoom;
+    if (handle == 4) {
+      selection = initialCrop.translated(delta.toPoint());
+      return;
+    }
+    int sx = handle % 3 - 1, sy = handle / 3 - 1;
+    QTransform rotation;
+    rotation.rotate(angle);
+    delta = rotation.inverted().map(delta);
+    double w = initialCrop.width(), h = initialCrop.height();
+    double nw = clamp(w + sx * delta.x(), 1., 32000.);
+    double nh = clamp(h + sy * delta.y(), 1., 32000.);
+    if (proportional) {
+      double scale = abs(nw / w - 1) > abs(nh / h - 1) ? nw / w : nh / h;
+      scale = min(scale, 32000. / max(w, h));
+      nw = max(1., round(w * scale));
+      nh = max(1., round(h * scale));
+    }
+    auto center = QRectF(initialCrop).center() +
+                  rotation.map(QPointF(sx * (nw - w), sy * (nh - h)) / 2);
+    selection = QRect(qRound(center.x() - nw / 2), qRound(center.y() - nh / 2),
+                      qRound(nw), qRound(nh));
+  }
   // The nine positions form a 3x3 grid. The center moves the selection.
   QPointF grip(int i) const {
-    return origin() + zoom * (QPointF(selection.topLeft()) +
-                              QPointF(selection.width() * (i % 3) * .5,
-                                      selection.height() * (i / 3) * .5));
+    if (i == rotationHandle) {
+      QTransform direction;
+      if (tool == Transform || tool == Marquee)
+        direction.rotate(angle);
+      return grip(1) + direction.map(QPointF(0, -16));
+    }
+    auto point = QPointF(selection.topLeft()) +
+                 QPointF(selection.width() * (i % 3) * .5,
+                         selection.height() * (i / 3) * .5);
+    return origin() + zoom * boxRotation().map(point);
   }
   int gripAt(QPointF pos) const {
-    if (tool != 1 || selection.isEmpty())
+    if ((tool != 1 && tool != Transform && tool != Marquee) || selection.isEmpty())
       return -1;
+    if (QLineF(pos, grip(rotationHandle)).length() <= 8)
+      return rotationHandle;
+    if (tool >= Marquee && QLineF(pos, grip(4)).length() <
+        min(5., min(selection.width(), selection.height()) * zoom * .3))
+      return 4;
     int best = -1;
-    double distance = 9;
+    double distance = tool >= Marquee ? 10 : 9;
     for (int i = 0; i < 9; i++)
       if (i != 4) {
         double d = QLineF(pos, grip(i)).length();
@@ -209,9 +430,15 @@ struct Canvas : QWidget {
           distance = d;
         }
       }
-    return best >= 0 ? best : QRectF(selection).contains(pixel(pos)) ? 4 : -1;
+    return best >= 0 ? best : QRectF(selection).contains(boxRotation().inverted().map(pixel(pos))) ? 4 : -1;
   }
   void adjustCrop() {
+    if (handle == rotationHandle) {
+      auto center = grip(4);
+      angle = remainder(initialAngle + QLineF(center, start).angle() -
+                            QLineF(center, mouse).angle(), 360.);
+      return;
+    }
     QPoint diff = ((mouse - start) / zoom).toPoint();
     if (handle == 4) {
       selection = initialCrop;
@@ -232,12 +459,6 @@ struct Canvas : QWidget {
            mh = limit(sy, ay, d.size.height());
     double w = clamp(double(initialCrop.width() + sx * diff.x()), 1., mw);
     double h = clamp(double(initialCrop.height() + sy * diff.y()), 1., mh);
-    if (aspect > 0) {
-      if (!sx || (sy && abs(diff.y()) * aspect > abs(diff.x())))
-        w = h * aspect;
-      w = min({w, mw, mh * aspect});
-      h = w / aspect;
-    }
     selection =
         QRect(qRound(ax + (sx - 1) * w * .5), qRound(ay + (sy - 1) * h * .5),
               max(1, qRound(w)), max(1, qRound(h)))
@@ -245,28 +466,29 @@ struct Canvas : QWidget {
   }
   int picking = 0;
   function<void(int, int)> pick;
-  void constrain() {
-    if (!aspect || selection.isEmpty())
-      return;
-    if (selection.width() > selection.height() * aspect)
-      selection.setWidth(max(1, qRound(selection.height() * aspect)));
-    else
-      selection.setHeight(max(1, qRound(selection.width() / aspect)));
-  }
   function<void()> change, snapshot, status, cropNow;
-  function<void(bool)> cropAvailable;
+  void beginCrop() {
+    selection = QRect({}, d.size);
+    picking = 0;
+    fit = true;
+    scaleFit();
+  }
   void clearCrop() {
+    localUndo.clear();
+    localRedo.clear();
+    if (selection.isValid())
+      drag = false;
+    angle = 0;
     selection = {};
-    cropAvailable(false);
   }
   function<void(QStringList)> openPaths;
   Canvas() {
-    cloneTimer.setSingleShot(true);
-    connect(&cloneTimer, &QTimer::timeout, this, &Canvas::startClonePreview);
-    connect(&cloneWorker, &QFutureWatcher<ClonePreview>::finished, this,
+    previewTimer.setSingleShot(true);
+    connect(&previewTimer, &QTimer::timeout, this, &Canvas::startTipPreview);
+    connect(&previewWorker, &QFutureWatcher<TipPreview>::finished, this,
             [this] {
-              cloneBusy = false;
-              preview = cloneWorker.result();
+              previewBusy = false;
+              preview = previewWorker.result();
               update();
             });
     setMouseTracking(true);
@@ -358,7 +580,7 @@ struct Canvas : QWidget {
   }
   bool onDivider(QPointF pos) const {
     auto r = visibleImage();
-    return view == 3 && !peek && !picking && !r.isEmpty() &&
+    return tool != Transform && tool != Marquee && view == 3 && !peek && !picking && !r.isEmpty() &&
            pos.y() >= r.top() && pos.y() <= r.bottom() &&
            abs(pos.x() - divider()) <= 7;
   }
@@ -372,48 +594,75 @@ struct Canvas : QWidget {
       q.setFont(font());
       q.setPen(QColor("#aaa"));
       q.drawText(rect().translated(0, 12), Qt::AlignCenter,
-                 "Drop an image here or click to open");
+                 "Drop an image here");
       return;
     }
     q.translate(origin());
     q.scale(zoom, zoom);
     QRectF box(QPointF(), d.size);
-    q.setRenderHint(QPainter::SmoothPixmapTransform, zoom < 1);
-    if (f.result.hasAlphaChannel())
+    q.save();
+    if (tool == 1 && angle) {
+      q.setClipRect(box);
+      q.setTransform(cropRotation(), true);
+    }
+    q.setRenderHint(QPainter::SmoothPixmapTransform, zoom < 1 || (tool == 1 && angle));
+    const auto &display = tool == Move && !moveOffset.isNull() && !moveFrame.result.isNull()
+                              ? moveFrame : f;
+    if (display.result.hasAlphaChannel())
       drawChecker(q, box);
     int mode = peek ? 1 : view;
-    q.drawImage(box, mode == 0   ? f.original
-                     : mode == 1 ? f.adjusted
-                                 : f.result);
-    if (mode == 3) {
+    q.drawImage(box, mode == 0   ? display.original
+                     : mode == 1 ? display.adjusted
+                                 : display.result);
+    if (mode == 3 && tool != Transform) {
       q.save();
-      q.setClipRect(
-          QRectF(0, 0, (divider() - origin().x()) / zoom, box.height()));
-      q.drawImage(box, f.adjusted);
+      auto split = QRectF(0, 0, (divider() - origin().x()) / zoom, box.height());
+      q.setTransform(cropRotation().inverted(), true);
+      q.setClipRect(split, Qt::IntersectClip);
+      q.setTransform(cropRotation(), true);
+      q.drawImage(box, display.adjusted);
       q.restore();
     }
     q.setRenderHint(QPainter::SmoothPixmapTransform, false);
-    if (spots)
-      q.drawImage(box, f.spots);
-    if (marks)
-      q.drawImage(box, f.overlay);
+    q.restore();
+    if (tool == Transform && !selection.isEmpty())
+      previewTransform(q, box, movement());
+    const QColor red("#ff3333");
+    if (!marquee.isEmpty() && (painting() || tool == 0 || tool == Move)) {
+      q.setPen(QPen(red, 2 / zoom));
+      q.drawPath(marqueePath().translated(moveOffset));
+    }
     if (!selection.isEmpty()) {
-      QPainterPath path;
-      path.addRect(box);
-      path.addRect(selection);
-      q.fillPath(path, QColor(0, 0, 0, 150));
-      q.setPen(QPen(Qt::white, 0, Qt::DashLine));
-      q.drawRect(QRectF(selection));
+      auto outline = boxRotation().map(QPolygonF(QRectF(selection)));
+      if (tool == 1) {
+        QPainterPath path;
+        path.addRect(box);
+        path.addRect(selection);
+        q.fillPath(path, QColor(0, 0, 0, 150));
+        q.setPen(QPen(Qt::black, 0));
+        q.drawPolygon(outline);
+        q.setPen(QPen(Qt::white, 0, Qt::DashLine));
+      } else {
+        q.setPen(QPen(red, 2 / zoom));
+      }
+      q.drawPolygon(outline);
       q.save();
       q.resetTransform();
-      q.setPen(QColor("#232323"));
-      q.setBrush(Qt::white);
+      const double half = tool == 1 ? 4 : 6;
+      q.setPen(tool == 1 ? QColor("#232323") : red);
+      q.setBrush(tool == 1 ? QColor(Qt::white) : red);
       for (int i = 0; i < 9; i++)
         if (i != 4)
-          q.drawRect(QRectF(grip(i) - QPointF(4, 4), QSizeF(8, 8)));
+          q.drawRect(QRectF(grip(i) - QPointF(half, half), QSizeF(2 * half, 2 * half)));
+      q.setRenderHint(QPainter::Antialiasing);
+      auto knob = grip(rotationHandle);
+      q.setPen(QPen(tool == 1 ? QColor(Qt::white) : red, 2));
+      q.drawLine(grip(1), knob);
+      q.setBrush(QColor("#232323"));
+      q.drawEllipse(knob, 6, 6);
       q.restore();
     }
-    if (mode == 3 && !visibleImage().isEmpty()) {
+    if (mode == 3 && tool != Transform && tool != Marquee && !visibleImage().isEmpty()) {
       q.save();
       q.resetTransform();
       auto r = visibleImage();
@@ -430,9 +679,9 @@ struct Canvas : QWidget {
         q.drawLine(QLineF(x + dx, y - 5, x + dx, y + 5));
       q.restore();
     }
+    if (canPreviewTip())
+      drawTipPreview(q, mode);
     if (tool == 5 && anchored && !sampling) {
-      if (canPreviewClone())
-        drawClonePreview(q, mode);
       auto src = drag && !pan ? pixel(mouse) + delta : anchor;
       for (auto color : {Qt::black, Qt::white}) {
         q.setPen(QPen(color, (color == Qt::black ? 3. : 1.) / zoom));
@@ -447,11 +696,11 @@ struct Canvas : QWidget {
           QRectF(pixel(mouse) + QPointF(9, 9) / zoom, QSizeF(12, 12) / zoom));
       q.setBrush(Qt::NoBrush);
     }
-    if (tool == 2 && sampling && !drag && !picking && underMouse()) {
+    if (paintsColor() && sampling && !drag && !picking && underMouse()) {
       drawLoupe(q);
       return;
     }
-    if (tool >= 2 && tool != Bucket && !picking && underMouse() && !splitting &&
+    if (painting() && tool != Bucket && !picking && underMouse() && !splitting &&
         (sampling || !onDivider(mouse))) {
       q.setRenderHint(QPainter::Antialiasing);
       for (auto color : {Qt::black, Qt::white}) {
@@ -460,7 +709,7 @@ struct Canvas : QWidget {
             tool == 5 && anchored && !sampling
                 ? QRectF(cloneTarget(pixelPoint(pixel(mouse)), diameter))
                       .center()
-                : pixel(mouse);
+                : tipCenter(pixel(mouse));
         drawShape(q, shape, center, diameter);
       }
     }
@@ -495,81 +744,136 @@ struct Canvas : QWidget {
     }
     return {dest, patch};
   }
-  struct CloneKey {
+  struct PreviewKey {
     QPoint point, offset;
     int size = 0, opacity = 0;
     Shape shape = Circle;
     int threshold = -1;
-    bool finalStage = false;
     qint64 adjusted = 0, result = 0, mask = 0;
-    bool operator==(const CloneKey &) const = default;
+    int tool = 0;
+    bool allLayers = false;
+    QPointF center;
+    int feather = 0, gray = 0, layer = 0;
+    QPainterPath selection;
+    bool operator==(const PreviewKey &) const = default;
   };
-  struct ClonePreview {
-    CloneKey key;
+  struct TipPreview {
+    PreviewKey key;
     QImage adjusted, result;
     QRegion clip;
+    QImage original;
   };
-  ClonePreview preview;
-  QTimer cloneTimer;
-  QFutureWatcher<ClonePreview> cloneWorker;
-  bool cloneBusy = false;
-  CloneKey cloneKey() const {
-    auto point = pixelPoint(pixel(mouse));
+  TipPreview preview;
+  QTimer previewTimer;
+  QFutureWatcher<TipPreview> previewWorker;
+  bool previewBusy = false;
+  QPointF tipCenter(QPointF at) const {
+    if ((tool == Paintbrush || tool == Eraser) &&
+        (diameter == 1 || (feather && diameter <= 3)))
+      return QPointF(pixelPoint(at)) + QPointF(.5, .5);
+    return at;
+  }
+  PreviewKey previewKey() const { return tipKey(pixel(mouse)); }
+  PreviewKey tipKey(QPointF at) const {
+    auto point = pixelPoint(at);
     return {point,
             pixelPoint(anchor) - point,
             diameter,
             opacity,
             shape,
             contiguous ? tolerance : -1,
-            bool(stage),
             f.adjusted.cacheKey(),
             f.result.cacheKey(),
-            d.mask[0].cacheKey()};
+            d.layers.isEmpty() ? 0 : d.layers.at(d.selected).paint.cacheKey(),
+            tool, tool == Eraser && eraseAll,
+            tool == 5 ? QPointF(point) + QPointF(.5, .5) : tipCenter(at),
+            feather, tool == Eraser ? 0 : brushValue(), d.selected,
+            marquee.isEmpty() ? QPainterPath() : selectedPixels()};
   }
-  bool canPreviewClone() const {
-    return tool == 5 && anchored && !sampling && underMouse() && !drag &&
-           !splitting && !picking && !onDivider(mouse) && d.enabled[stage] &&
-           sampleImage().size() == d.size &&
-           sampleImage().rect().contains(pixelPoint(pixel(mouse)));
+  bool canPreviewTip() const {
+    return (tool == Eraser || (tool == Paintbrush && opacity) || (tool == 5 && anchored)) &&
+           !sampling && underMouse() && !drag &&
+           ((tool == Eraser && eraseAll) || d.layers.isEmpty() || (d.layers.at(d.selected).visible &&
+                                           d.layers.at(d.selected).opacity)) &&
+           (marquee.isEmpty() || marqueePath().contains(
+               QPointF(pixelPoint(pixel(mouse))) + QPointF(.5, .5))) &&
+           !splitting && !picking && !onDivider(mouse) &&
+           f.adjusted.size() == d.size &&
+           f.adjusted.rect().contains(pixelPoint(pixel(mouse)));
+  }
+  static void hardTip(QPainter &p, Shape shape, QPointF center, int size, QColor color) {
+    p.setPen(Qt::NoPen);
+    p.setBrush(color);
+    if (size == 1)
+      p.drawRect(QRect(pixelPoint(center), QSize(1, 1)));
+    else
+      drawShape(p, shape, center, size);
+  }
+  static Stamp previewStamp(const QImage &source, const PreviewKey &key) {
+    if (key.tool == 5)
+      return cloneStamp(source, key.point, key.offset, key.size, key.shape);
+    auto area = QRectF(key.center - QPointF(key.size, key.size) * .5,
+                       QSizeF(key.size, key.size)).toAlignedRect().intersected(source.rect());
+    if (area.isEmpty())
+      return {};
+    if (key.feather && key.size > 1)
+      return {area, tipPatch(area, key.center, key.gray, key.size, key.shape, key.feather)};
+    QImage patch(area.size(), QImage::Format_ARGB32_Premultiplied);
+    patch.fill(0);
+    QPainter p(&patch);
+    p.translate(-area.topLeft());
+    p.setRenderHint(QPainter::Antialiasing, key.size > 1);
+    hardTip(p, key.shape, key.center, key.size, QColor(key.gray, key.gray, key.gray));
+    p.end();
+    return {area, patch};
   }
   // Re-render a hypothetical single dab on a private document. Diffusion
   // depends on pixels outside the brush, so cropping before rendering is wrong.
-  static ClonePreview predictClone(Doc doc, Frame frame, CloneKey key) {
+  static TipPreview predictTip(Doc doc, Frame frame, PreviewKey key) {
     auto src = doc;
-    auto stamp =
-        cloneStamp(frame.adjusted, key.point, key.offset, key.size, key.shape);
+    auto stamp = previewStamp(frame.adjusted, key);
     if (stamp.dest.isEmpty())
       return {};
     QRegion clip;
     if (key.threshold >= 0) {
       clip = localClip(
-          connectedArea(key.finalStage ? frame.result : frame.adjusted,
+          connectedArea(frame.adjusted,
                         key.point, key.threshold),
           stamp.dest);
-      if (key.finalStage)
-        return {key, {}, {}, clip};
     }
     QImage base, strength;
-    paintMask(doc, 0, 5, key.size, false, base, strength,
-              QPointF(key.point) + QPointF(.5, .5),
-              [&](QPainter &p, const QTransform &, QPoint) {
-                p.setClipRect(QRect({}, doc.size));
+    if (key.tool == Eraser) {
+      QMap<int, EraseStroke> strokes;
+      eraseLayers(doc, key, clip, strokes);
+    } else {
+      paintLayer(doc, key.tool, key.size, false, base, strength,
+              key.center,
+              [&](QPainter &p, QPoint) {
+                if (key.selection.isEmpty())
+                  p.setClipRect(QRect({}, doc.size));
+                else
+                  p.setClipPath(key.selection);
                 if (key.threshold >= 0)
                   p.setClipRegion(clip, Qt::IntersectClip);
                 p.setOpacity(key.opacity / 100.);
-                p.drawImage(stamp.dest.topLeft(), stamp.patch);
+                p.setRenderHint(QPainter::Antialiasing, key.size > 1);
+                if (key.tool == Paintbrush && (!key.feather || key.size == 1)) {
+                  hardTip(p, key.shape, key.center, key.size, QColor(key.gray, key.gray, key.gray));
+                } else
+                  p.drawImage(stamp.dest.topLeft(), stamp.patch);
               });
+    }
     auto after = ::render(doc, src, frame);
     return {key, after.adjusted.copy(stamp.dest), after.result.copy(stamp.dest),
-            clip};
+            clip, key.tool == Eraser ? after.original.copy(stamp.dest) : QImage()};
   }
-  void startClonePreview() {
-    if (!canPreviewClone() || (stage && !contiguous) || cloneBusy ||
-        preview.key == cloneKey())
+  void startTipPreview() {
+    if (!canPreviewTip() || previewBusy ||
+        preview.key == previewKey())
       return;
-    cloneBusy = true;
-    cloneWorker.setFuture(
-        QtConcurrent::run(&Canvas::predictClone, d, f, cloneKey()));
+    previewBusy = true;
+    previewWorker.setFuture(
+        QtConcurrent::run(&Canvas::predictTip, d, f, previewKey()));
   }
   static void drawChecker(QPainter &q, QRectF box) {
     QPixmap tile(20, 20);
@@ -580,44 +884,52 @@ struct Canvas : QWidget {
     t.end();
     q.fillRect(box, QBrush(tile));
   }
-  void drawClonePreview(QPainter &p, int mode) {
-    auto key = cloneKey();
-    auto stamp =
-        cloneStamp(sampleImage(), key.point, key.offset, key.size, key.shape);
-    if (stamp.dest.isEmpty())
+  void drawTipPreview(QPainter &p, int mode) {
+    auto key = previewKey();
+    if (!marquee.isEmpty() && key.selection.isEmpty())
       return;
-    if (contiguous && preview.key != key) {
-      if (!cloneBusy && !cloneTimer.isActive())
-        cloneTimer.start(32);
+    if ((contiguous || tool == Eraser) && preview.key != key) {
+      if (!previewBusy && !previewTimer.isActive())
+        previewTimer.start(tool == Eraser ? 16 : 32);
       return;
     }
+    auto stamp = previewStamp(f.adjusted, key);
+    if (stamp.dest.isEmpty())
+      return;
     p.save();
     p.setClipRect(QRect({}, d.size));
+    if (!key.selection.isEmpty())
+      p.setClipPath(key.selection, Qt::IntersectClip);
     if (contiguous)
       p.setClipRegion(preview.clip, Qt::IntersectClip);
-    bool ready = !stage && preview.key == key && !preview.result.isNull();
-    if (f.result.hasAlphaChannel() && (stage || ready)) {
+    bool ready = preview.key == key && !preview.result.isNull();
+    if (f.result.hasAlphaChannel() && ready) {
       // Restore the backing checker only inside the actual stamp footprint.
-      auto center = QRectF(cloneTarget(key.point, key.size)).center();
       QRegion footprint;
-      for (int y = stamp.dest.top(); y <= stamp.dest.bottom(); ++y) {
-        double dy = y + .5 - center.y();
-        double rHalf = key.size * .5;
-        double dx = key.shape == Square ? rHalf
-                    : key.shape == Triangle
-                        ? (rHalf + dy) * .5
-                        : sqrt(max(0., rHalf * rHalf - dy * dy));
-        int l = max(stamp.dest.left(), qCeil(center.x() - dx - .5));
-        int r = min(stamp.dest.right(), qFloor(center.x() + dx - .5));
-        if (l <= r)
-          footprint += QRect(l, y, r - l + 1, 1);
+      auto center = QRectF(cloneTarget(key.point, key.size)).center() - stamp.dest.topLeft();
+      for (int y = 0; y < stamp.patch.height(); ++y) {
+        auto row = reinterpret_cast<const QRgb *>(stamp.patch.constScanLine(y));
+        int start = -1;
+        for (int x = 0; x <= stamp.patch.width(); ++x) {
+          if (x < stamp.patch.width() &&
+              (key.tool != 5 ? qAlpha(row[x]) != 0
+                         : distanceToEdge(key.shape, x + .5 - center.x(),
+                                          y + .5 - center.y()) <= key.size * .5)) {
+            if (start < 0)
+              start = x;
+          } else if (start >= 0) {
+            footprint += QRect(stamp.dest.x() + start, stamp.dest.y() + y, x - start, 1);
+            start = -1;
+          }
+        }
       }
       p.setClipRegion(footprint, Qt::IntersectClip);
       drawChecker(p, stamp.dest);
     }
     if (ready) {
       bool adjusted = mode == 0 || mode == 1;
-      auto image = (adjusted ? preview.adjusted : preview.result)
+      auto image = (mode == 0 && tool == Eraser ? preview.original
+                     : adjusted ? preview.adjusted : preview.result)
                        .convertToFormat(QImage::Format_ARGB32_Premultiplied);
       for (int y = 0; y < image.height(); ++y) {
         auto row = reinterpret_cast<QRgb *>(image.scanLine(y));
@@ -633,11 +945,10 @@ struct Canvas : QWidget {
       }
       p.drawImage(stamp.dest.topLeft(), image);
     } else {
-      if (!stage) {
-        p.setOpacity(opacity / 100.);
-        if (!cloneBusy && !cloneTimer.isActive())
-          cloneTimer.start(32);
-      }
+      double layerOpacity = d.layers.isEmpty() ? 1. : d.layers.at(d.selected).opacity / 100.;
+      p.setOpacity(opacity / 100. * layerOpacity);
+      if (!previewBusy && !previewTimer.isActive())
+        previewTimer.start(32);
       p.drawImage(stamp.dest.topLeft(), stamp.patch);
     }
     p.restore();
@@ -677,7 +988,7 @@ struct Canvas : QWidget {
     return patch;
   }
   static constexpr int MatchTone = 8, Bucket = 9;
-  bool contiguous = false;
+  bool contiguous = false, fillContiguous = true;
   QImage strokeArea;
   // Flood horizontal runs from the seed. Scan only the rows directly above
   // and below each run, so matching diagonal corners stay disconnected.
@@ -722,10 +1033,7 @@ struct Canvas : QWidget {
     return mask;
   }
   static QImage connectedArea(const QImage &src, QPoint seed, int threshold) {
-    // Final output contains binary ink/paper indices, regardless of palette.
-    return flood(src, seed,
-                 src.format() == QImage::Format_Indexed8 ? 0 : threshold,
-                 [](QRect) {});
+    return flood(src, seed, threshold, [](QRect) {});
   }
   static QRegion localClip(const QImage &mask, QRect bounds) {
     QRegion region;
@@ -751,74 +1059,125 @@ struct Canvas : QWidget {
   QImage strokeBase, coverage;
   // Freeze the source and target per stroke. Overlapping dabs must not
   // progressively expand the range or accumulate extra opacity.
-  QImage matchPatch(QRect area, QPointF center) {
+  static QImage tipPatch(QRect area, QPointF center, int gray, int diameter,
+                         Shape shape, int feather, const QImage &toneSource = {},
+                         int tolerance = 0) {
     QImage patch(area.size(), QImage::Format_ARGB32_Premultiplied);
-    patch.fill(0);
-    const auto paint = qRgb(baseTone, baseTone, baseTone);
+    const double radius = diameter * .5;
+    const double fade = max(1., radius * feather / 100.);
     for (int y = area.top(); y <= area.bottom(); ++y) {
-      const auto src = toneSource.constScanLine(y);
+      const auto src = toneSource.isNull() ? nullptr : toneSource.constScanLine(y);
       auto row = reinterpret_cast<QRgb *>(patch.scanLine(y - area.top()));
       for (int x = area.left(); x <= area.right(); ++x) {
-        double dx = x + .5 - center.x(), dy = y + .5 - center.y();
-        if (diameter > 1 && distanceToEdge(shape, dx, dy) > diameter * .5)
-          continue;
-        if (abs(src[x] - baseTone) > tolerance)
-          continue;
-        row[x - area.left()] = paint;
+        double distance = distanceToEdge(shape, x + .5 - center.x(),
+                                         y + .5 - center.y());
+        int alpha = 255;
+        if ((src && abs(src[x] - gray) > tolerance) ||
+            (diameter > 1 && distance > radius))
+          alpha = 0;
+        else if (feather && diameter > 1) {
+          double t = clamp((radius - distance) / fade, 0., 1.);
+          alpha = qRound(255 * t * t * (3 - 2 * t));
+        }
+        row[x - area.left()] = qPremultiply(qRgba(gray, gray, gray, alpha));
       }
     }
     return patch;
   }
+  struct EraseStroke {
+    QImage base, coverage;
+  };
+  QMap<int, EraseStroke> erasing;
+  static void eraseLayers(Doc &d, const PreviewKey &key, const QRegion &clip,
+                          QMap<int, EraseStroke> &erasing) {
+    if (key.threshold >= 0 && clip.isEmpty())
+      return;
+    d.ensureLayers();
+    auto view = d.transform();
+    auto center = key.center;
+    int diameter = key.size, feather = key.feather;
+    auto shape = key.shape;
+    auto area = QRectF(center - QPointF(diameter, diameter) * .5,
+                       QSizeF(diameter, diameter)).toAlignedRect().intersected(QRect({}, d.size));
+    QImage patch;
+    if (feather && diameter > 1)
+      patch = tipPatch(area, center, 0, diameter, shape, feather);
+    auto draw = [&](QPainter &p, QPoint) {
+      if (key.selection.isEmpty())
+        p.setClipRect(QRect({}, d.size));
+      else
+        p.setClipPath(key.selection);
+      if (!clip.isEmpty())
+        p.setClipRegion(clip, Qt::IntersectClip);
+      p.setOpacity(key.opacity / 100.);
+      p.setRenderHint(QPainter::Antialiasing, diameter > 1);
+      if (patch.isNull())
+        hardTip(p, shape, center, diameter, Qt::black);
+      else
+        p.drawImage(area.topLeft(), patch);
+    };
+    // Image and paint can have different scales, rotations and offsets.
+    auto erase = [&](int id, QImage &pixels, QTransform position) {
+      if (pixels.isNull())
+        return;
+      auto &stroke = erasing[id];
+      blendDab(pixels, (position * view).inverted(), Eraser, diameter, true,
+               stroke.base, stroke.coverage, center, draw);
+    };
+    for (int i = 0; i < d.layers.size(); ++i) {
+      if (!key.allLayers && i != d.selected)
+        continue;
+      auto &layer = d.layers[i];
+      erase(i * 2, layer.image, layer.position);
+      erase(i * 2 + 1, layer.paint, layer.paintPosition);
+    }
+  }
   void dab(QPointF at) {
-    int v = tool == 2 ? brushValue() : 0;
-    if (stage)
-      v = v >= 128 ? 255 : 0;
-    paintMask(d, stage, tool, diameter, drag, strokeBase, coverage, at,
-              [&](QPainter &q, const QTransform &mapping, QPoint point) {
-                drawDab(q, mapping, at, point, v);
+    if (tool == Eraser) {
+      auto key = tipKey(at);
+      if (!QRect({}, d.size).contains(key.point) || (!marquee.isEmpty() && key.selection.isEmpty()))
+        return;
+      if (!drag)
+        erasing.clear();
+      auto clip = strokeArea.isNull() ? QRegion() :
+          localClip(strokeArea, cloneTarget(key.point, diameter).adjusted(-2, -2, 2, 2));
+      eraseLayers(d, key, clip, erasing);
+      return;
+    }
+    int v = paintsColor() ? brushValue() : 0;
+    paintLayer(d, tool, diameter, drag, strokeBase, coverage, at,
+              [&](QPainter &q, QPoint point) {
+                drawDab(q, at, point, v);
               });
   }
   template <typename Paint>
-  static void paintMask(Doc &d, int stage, int tool, int diameter, bool drag,
+  static void paintLayer(Doc &d, int tool, int diameter, bool drag,
                         QImage &strokeBase, QImage &coverage, QPointF at,
                         Paint paint) {
-    auto &m = d.mask[stage];
-    if (m.isNull()) {
-      m = QImage(d.src.size(), QImage::Format_ARGB32_Premultiplied);
-      m.fill(0);
-    }
-    double factor =
-        max(1., max(double(d.size.width()) /
-                        (d.turn % 2 ? d.crop.height() : d.crop.width()),
-                    double(d.size.height()) /
-                        (d.turn % 2 ? d.crop.width() : d.crop.height())));
-    if (m.width() < d.src.width() * factor &&
-        factor * factor * d.src.width() * d.src.height() <= 64000000) {
-      m = m.scaled(qCeil(d.src.width() * factor),
-                   qCeil(d.src.height() * factor));
-    }
-    auto point = QPoint(floor(at.x()), floor(at.y()));
+    auto point = pixelPoint(at);
     if (!QRect({}, d.size).contains(point))
       return;
-
-    auto mapping = d.transform().inverted() *
-                   QTransform::fromScale(double(m.width()) / d.src.width(),
-                                         double(m.height()) / d.src.height());
-    if (stage || tool == Bucket) {
+    d.ensureLayers();
+    auto &layer = d.layers[d.selected];
+    auto t = d.transform();
+    if ((!drag || coverage.isNull()) && !layer.preparePaint(t, d.size))
+      return;
+    auto &m = layer.paint;
+    auto mapping = (layer.paintPosition * t).inverted();
+    if (tool == Bucket) {
       QPainter q(&m);
       q.setTransform(mapping);
-      paint(q, mapping, point);
+      paint(q, point);
       return;
     }
 
-    // Measure coverage in mask coordinates, including scaled or rotated crops.
-    // Keep the strongest dab at each pixel, always blended over the mask as it
-    // was at mouse-down. A soft edge can still be filled by the brush centre.
-    if (!drag || coverage.size() != m.size()) {
-      strokeBase = m;
-      coverage = QImage(m.size(), QImage::Format_Grayscale8);
-      coverage.fill(0);
-    }
+    blendDab(m, mapping, tool, diameter, drag, strokeBase, coverage, at, paint);
+  }
+  template <typename Paint>
+  static void blendDab(QImage &m, const QTransform &mapping, int tool, int diameter,
+                       bool drag, QImage &strokeBase, QImage &coverage, QPointF at,
+                       Paint paint) {
+    auto point = pixelPoint(at);
     const double extent = diameter * .5 + 2;
     auto bounds = mapping
                       .mapRect(QRectF(at.x() - extent, at.y() - extent,
@@ -827,13 +1186,23 @@ struct Canvas : QWidget {
                       .intersected(m.rect());
     if (bounds.isEmpty())
       return;
+    if (tool == Eraser && m.format() != QImage::Format_ARGB32_Premultiplied)
+      m = m.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    // Measure coverage in mask coordinates, including scaled or rotated crops.
+    // Keep the strongest dab at each pixel, always blended over the mask as it
+    // was at mouse-down. A soft edge can still be filled by the brush centre.
+    if (!drag || coverage.size() != m.size()) {
+      strokeBase = m;
+      coverage = QImage(m.size(), QImage::Format_Grayscale8);
+      coverage.fill(0);
+    }
     QImage ink(bounds.size(), QImage::Format_ARGB32_Premultiplied);
     ink.fill(0);
     {
       QPainter q(&ink);
       q.setTransform(mapping *
                      QTransform::fromTranslate(-bounds.x(), -bounds.y()));
-      paint(q, mapping, point);
+      paint(q, point);
     }
     for (int y = 0; y < ink.height(); ++y) {
       int row = bounds.y() + y;
@@ -848,45 +1217,53 @@ struct Canvas : QWidget {
         if (a <= strength[x])
           continue;
         strength[x] = a;
-        // Restore takes away the same fraction of the old correction.
         int retained = 255 - a;
-        int gray = (tool == 7 ? 0 : qRed(dab[x])) +
-                   (qRed(original[x]) * retained + 127) / 255;
-        int alpha =
-            (tool == 7 ? 0 : a) + (qAlpha(original[x]) * retained + 127) / 255;
+        auto scale = [retained](int v) { return (v * retained + 127) / 255; };
+        int alpha = scale(qAlpha(original[x]));
+        if (tool == Eraser) {
+          result[x] = qRgba(scale(qRed(original[x])), scale(qGreen(original[x])),
+                            scale(qBlue(original[x])), alpha);
+          continue;
+        }
+        int gray = qRed(dab[x]) + scale(qRed(original[x]));
+        alpha += a;
         result[x] = qRgba(gray, gray, gray, alpha);
       }
     }
   }
-  void drawDab(QPainter &q, const QTransform &mapping, QPointF at, QPoint point,
-               int v) {
-    auto &m = d.mask[stage];
-    q.setClipRect(QRect({}, d.size));
-    if (stage && tool == 7)
-      q.setCompositionMode(QPainter::CompositionMode_DestinationOut);
+  void drawDab(QPainter &q, QPointF at, QPoint point, int v) {
+    if (marquee.isEmpty())
+      q.setClipRect(QRect({}, d.size));
+    else
+      q.setClipPath(selectedPixels());
     q.setPen(Qt::NoPen);
     QColor color(v, v, v);
-    if (!stage) {
-      q.setOpacity(opacity / 100.);
-      q.setRenderHint(QPainter::Antialiasing, diameter > 1);
-    }
-    auto &ids = d.tools[stage];
-    if (ids.isNull()) {
-      ids = QImage(m.size(), QImage::Format_Grayscale8);
-      ids.fill(0);
-    } else if (ids.size() != m.size())
-      ids = ids.scaled(m.size());
+    q.setOpacity(opacity / 100.);
+    q.setRenderHint(QPainter::Antialiasing, diameter > 1);
     if (tool == Bucket) {
-      QPainter id(&ids);
-      id.setTransform(mapping);
       q.setOpacity(1);
       q.setRenderHint(QPainter::Antialiasing, false);
-      auto gray = f.adjusted.constScanLine(point.y())[point.x()];
-      QColor tone(gray, gray, gray);
-      flood(f.adjusted, point, tolerance, [&](QRect span) {
-        q.fillRect(span, tone);
-        id.fillRect(span, QColor(8, 8, 8));
-      });
+      auto fill = [&](QRect span) {
+        q.fillRect(span, color);
+      };
+      if (fillContiguous) {
+        flood(f.adjusted, point, tolerance, fill);
+      } else {
+        const int seed = f.adjusted.constScanLine(point.y())[point.x()];
+        for (int y = 0; y < f.adjusted.height(); ++y) {
+          const auto row = f.adjusted.constScanLine(y);
+          int start = -1;
+          for (int x = 0; x <= f.adjusted.width(); ++x) {
+            if (x < f.adjusted.width() && abs(row[x] - seed) <= tolerance) {
+              if (start < 0)
+                start = x;
+            } else if (start >= 0) {
+              fill(QRect(start, y, x - start, 1));
+              start = -1;
+            }
+          }
+        }
+      }
       return;
     }
     QRegion clip;
@@ -897,49 +1274,23 @@ struct Canvas : QWidget {
         return;
       q.setClipRegion(clip, Qt::IntersectClip);
     }
-    auto tag = [&](QRect area, const QImage &patch = QImage()) {
-      if (tool == 7 || !opacity && !stage)
+    if (tool == MatchTone || (tool == Paintbrush && feather && diameter > 1)) {
+      if (tool == MatchTone && (toneSource.isNull() || !opacity))
         return;
-      QPainter id(&ids);
-      id.setTransform(mapping);
-      id.setClipRect(QRect({}, d.size));
-      if (!strokeArea.isNull())
-        id.setClipRegion(clip, Qt::IntersectClip);
-      // Restore (7) erases the mask and never needs a legend entry.
-      int idValue = tool == MatchTone ? 7 : tool;
-      QColor label(idValue, idValue, idValue);
-      if (!patch.isNull()) {
-        QImage stamps(patch.size(), QImage::Format_ARGB32_Premultiplied);
-        for (int y = 0; y < patch.height(); ++y) {
-          auto dest = (QRgb *)stamps.scanLine(y);
-          auto src = (const QRgb *)patch.constScanLine(y);
-          for (int x = 0; x < patch.width(); ++x)
-            dest[x] = qAlpha(src[x]) ? label.rgb() : 0;
-        }
-        id.drawImage(area.topLeft(), stamps);
-      } else {
-        id.setPen(Qt::NoPen);
-        id.setBrush(label);
-        if (diameter == 1)
-          id.drawRect(QRect(point, QSize(1, 1)));
-        else
-          drawShape(id, shape, at, diameter);
-      }
-    };
-    if (tool == MatchTone) {
-      if (toneSource.isNull() || !opacity)
-        return;
+      if (feather && diameter <= 3)
+        at = QPointF(point) + QPointF(.5, .5);
       auto area = diameter == 1
                       ? QRect(point, QSize(1, 1))
                       : QRectF(at - QPointF(diameter * .5, diameter * .5),
                                QSizeF(diameter, diameter))
                             .toAlignedRect()
-                            .intersected(toneSource.rect());
+                            .intersected(QRect({}, d.size));
       if (area.isEmpty())
         return;
-      auto patch = matchPatch(area, at);
+      auto patch = tipPatch(area, at, tool == MatchTone ? baseTone : v,
+                            diameter, shape, feather,
+                            tool == MatchTone ? toneSource : QImage(), tolerance);
       q.drawImage(area.topLeft(), patch);
-      tag(area, patch);
       return;
     }
     if (tool == 6) {
@@ -951,7 +1302,6 @@ struct Canvas : QWidget {
         return;
       auto patch = smoothPatch(area, at);
       q.drawImage(area.topLeft(), patch);
-      tag(area, patch);
       return;
     }
     if (tool == 5) {
@@ -960,35 +1310,38 @@ struct Canvas : QWidget {
       if (stamp.dest.isEmpty())
         return;
       q.drawImage(stamp.dest.topLeft(), stamp.patch);
-      tag(stamp.dest, stamp.patch);
       return;
     }
-    tag({});
-    q.setBrush(color);
-    if (diameter == 1)
-      q.drawRect(QRect(point, QSize(1, 1)));
-    else
-      drawShape(q, shape, at, diameter);
+    hardTip(q, shape, at, diameter, color);
+  }
+  static bool controlClick(const QMouseEvent *e) {
+    // Qt maps the physical Control key on macOS to Meta.
+#ifdef Q_OS_MAC
+    if (e->modifiers().testFlag(Qt::MetaModifier))
+      return true;
+#endif
+    return e->modifiers().testFlag(Qt::ControlModifier);
   }
   void mousePressEvent(QMouseEvent *e) override {
-    if (d.src.isNull()) {
-      openPaths({});
+    if (controlClick(e))
       return;
-    }
+#ifdef Q_OS_MAC
+    // A macOS Control-click may arrive as a right press with no modifiers.
+    if (paintsColor() && e->button() == Qt::RightButton)
+      return;
+#endif
+    if (d.src.isNull())
+      return;
     if (!sampling || mouse != e->position())
       sampleOffset = {};
     start = last = mouse = e->position();
-    if (tool == 2 && !picking && e->button() != Qt::MiddleButton &&
-        (e->modifiers().testFlag(Qt::AltModifier) ||
-         e->button() == Qt::RightButton)) {
+    if (paintsColor() && !picking && e->button() != Qt::MiddleButton &&
+        (e->modifiers().testFlag(Qt::AltModifier) || e->button() == Qt::RightButton)) {
       drag = false;
       const auto hit = brushPixel();
-      const auto &image = sampleImage();
+      const auto &image = f.adjusted;
       if (image.size() == d.size && image.rect().contains(hit)) {
-        if (stage)
-          brushBit = 255 * image.pixelIndex(hit);
-        else
-          brushGray = image.constScanLine(hit.y())[hit.x()];
+        brushGray = image.constScanLine(hit.y())[hit.x()];
         brushPicked();
       }
       update();
@@ -998,6 +1351,7 @@ struct Canvas : QWidget {
       sampling = e->modifiers().testFlag(Qt::AltModifier);
     handle = gripAt(start);
     initialCrop = selection;
+    initialAngle = angle;
     if (e->button() == Qt::LeftButton && !sampling && onDivider(start) &&
         (handle < 0 || handle == 4)) {
       splitting = true;
@@ -1009,13 +1363,34 @@ struct Canvas : QWidget {
     if (picking && f.input.rect().contains(hit)) {
       pick(picking, f.input.constScanLine(hit.y())[hit.x()]);
       picking = 0;
-      setCursor(tool ? Qt::CrossCursor : Qt::OpenHandCursor);
+      updateToolCursor();
       return;
     }
     pan = tool == 0 || e->button() == Qt::MiddleButton;
     drag = true;
-    if (pan || tool == 1)
+    if (pan || tool == 1 || tool == Transform)
       return;
+    if (tool == Move) {
+      const auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(d.selected);
+      moveOffset = {};
+      drag = e->button() == Qt::LeftButton && QRect({}, d.size).contains(hit) &&
+             layer.visible && layer.opacity && (!layer.image.isNull() || !layer.paint.isNull()) &&
+             (marquee.isEmpty() || marqueePath().contains(QPointF(hit) + QPointF(.5, .5)));
+      return;
+    }
+    if (tool == Marquee) {
+      if (handle < 0)
+        clearMarquee();
+      update();
+      return;
+    }
+    if ((!d.layers.isEmpty() && !d.layers.at(d.selected).visible &&
+         !(tool == Eraser && eraseAll)) ||
+        (!marquee.isEmpty() && !e->modifiers().testFlag(Qt::AltModifier) &&
+         !marqueePath().contains(QPointF(hit) + QPointF(.5, .5)))) {
+      drag = false;
+      return;
+    }
     if (f.adjusted.size() != d.size || !f.adjusted.rect().contains(hit)) {
       drag = false;
       return;
@@ -1024,15 +1399,17 @@ struct Canvas : QWidget {
         (tool == 5 && !anchored)) {
       anchor = pos;
       anchored = true;
+      updateToolCursor();
       update();
       drag = false;
       status();
       return;
     }
     coverage = strokeBase = {};
+    erasing.clear();
     strokeArea = {};
     if (contiguous && tool != Bucket) {
-      strokeArea = connectedArea(sampleImage(), hit, tolerance);
+      strokeArea = connectedArea(f.adjusted, hit, tolerance);
       if (strokeArea.isNull()) {
         drag = false;
         return;
@@ -1045,14 +1422,9 @@ struct Canvas : QWidget {
     if (tool == 6)
       smoothSource = f.adjusted;
     delta = pixelPoint(anchor) - hit;
-    if (tool == 5) {
-      cloneSource = stage ? f.result : f.adjusted;
-      if (stage)
-        cloneSource.setColorTable({qRgb(0, 0, 0), qRgb(255, 255, 255)});
-    }
+    if (tool == 5)
+      cloneSource = f.adjusted;
     snapshot();
-    if (stage && (!f.marked[1] || d.signature.isEmpty()) && tool != 7)
-      d.signature = d.key();
     dab(pos);
     if (tool == Bucket)
       drag = false;
@@ -1063,7 +1435,7 @@ struct Canvas : QWidget {
       sampleOffset = {};
     mouse = e->position();
     sampling =
-        (tool == 2 || tool == 5) && e->modifiers().testFlag(Qt::AltModifier);
+        (paintsColor() || tool == 5) && e->modifiers().testFlag(Qt::AltModifier);
     if (splitting) {
       auto r = visibleImage();
       if (r.width() > 0)
@@ -1074,31 +1446,40 @@ struct Canvas : QWidget {
     static const Qt::CursorShape cursors[] = {
         Qt::SizeFDiagCursor, Qt::SizeVerCursor, Qt::SizeBDiagCursor,
         Qt::SizeHorCursor,   Qt::SizeAllCursor, Qt::SizeHorCursor,
-        Qt::SizeBDiagCursor, Qt::SizeVerCursor, Qt::SizeFDiagCursor};
+        Qt::SizeBDiagCursor, Qt::SizeVerCursor, Qt::SizeFDiagCursor,
+        Qt::PointingHandCursor};
     int hover = gripAt(mouse);
-    if (!drag && hover >= 0 && (hover != 4 || !onDivider(mouse)))
-      setCursor(cursors[hover]);
-    else if (!drag)
-      setCursor(sampling           ? Qt::CrossCursor
-                : onDivider(mouse) ? Qt::SplitHCursor
-                : tool == 5 && anchored && !picking &&
-                        sampleImage().rect().contains(pixelPoint(pixel(mouse)))
-                    ? Qt::BlankCursor
-                : tool || picking ? Qt::CrossCursor
-                                  : Qt::OpenHandCursor);
+    if (!drag && hover >= 0 && (hover != 4 || !onDivider(mouse))) {
+      if (tool >= Marquee && hover != 4 && hover != rotationHandle) {
+        static const Qt::CursorShape directions[] = {
+            Qt::SizeHorCursor, Qt::SizeFDiagCursor, Qt::SizeVerCursor, Qt::SizeBDiagCursor};
+        static constexpr int axes[] = {1, 2, 3, 0, 0, 0, 3, 2, 1};
+        setCursor(directions[(axes[hover] + qRound(angle / 45.) + 4) % 4]);
+      } else {
+        setCursor(cursors[hover]);
+      }
+    } else if (!drag)
+      updateToolCursor();
     if (drag) {
       if (pan)
         panBy(mouse - last);
-      else if (tool == 1) {
+      else if (tool == Move) {
+        moveOffset = ((mouse - start) / zoom).toPoint();
+        previewMove();
+      } else if (tool == Marquee) {
+        if (handle < 0)
+          selection = QRect(pixelPoint(pixel(start)), pixelPoint(pixel(mouse)))
+                          .normalized().intersected(QRect({}, d.size));
+        else
+          adjustTransform(e->modifiers().testFlag(Qt::ShiftModifier));
+        marquee = selection;
+        marqueeAngle = angle;
+      } else if (tool == Transform) {
+        if (handle >= 0)
+          adjustTransform(e->modifiers().testFlag(Qt::ShiftModifier));
+      } else if (tool == 1) {
         if (handle >= 0)
           adjustCrop();
-        else {
-          selection = QRect(pixel(start).toPoint(), pixel(mouse).toPoint())
-                          .normalized()
-                          .intersected(QRect({}, d.size));
-          constrain();
-        }
-        cropAvailable(selection.isValid());
       } else {
         int n = max(1, int(ceil(QLineF(last, mouse).length() / zoom /
                                 max(.5, diameter * .08))));
@@ -1113,13 +1494,27 @@ struct Canvas : QWidget {
   void mouseReleaseEvent(QMouseEvent *e) override {
     if ((drag || splitting) && mouse != e->position())
       mouseMoveEvent(e);
+    if (tool == Move && drag && !pan) {
+      auto offset = moveOffset;
+      auto lastPreview = std::move(moveFrame);
+      cancelMove();
+      if (!offset.isNull() && commitMove(offset) && !lastPreview.result.isNull())
+        f = std::move(lastPreview);
+    }
+    if (tool == Transform && drag && !pan && handle >= 0 &&
+        (initialCrop != selection || initialAngle != angle)) {
+      localUndo.append(Placement{initialCrop, initialAngle});
+      localRedo.clear();
+    }
     toneSource = strokeArea = {};
     coverage = strokeBase = {};
+    erasing.clear();
     drag = splitting = false;
+    updateToolCursor();
     update();
   }
-  void mouseDoubleClickEvent(QMouseEvent *) override {
-    if (tool == 1 && selection.isValid() && gripAt(mouse) == 4)
+  void mouseDoubleClickEvent(QMouseEvent *e) override {
+    if (!controlClick(e) && tool == 1 && selection.isValid() && gripAt(mouse) == 4)
       cropNow();
   }
   void leaveEvent(QEvent *) override {
@@ -1245,67 +1640,104 @@ struct Studio : QMainWindow {
   Canvas *c = new Canvas;
   Doc &d = c->d;
   Histogram *hist = new Histogram(c);
-  QLabel *info = new QLabel, *notice = new QLabel;
+  QLabel *info = new QLabel;
   QComboBox *method = new QComboBox, *channel = new QComboBox;
-  QTabBar *stage = new QTabBar;
-  QToolBar *options = new QToolBar("Tool options");
-  QLabel *toolName = new QLabel;
-  QMap<int, QPair<int, int>> brushSettings;
-  QSlider *graySlider = new QSlider(Qt::Horizontal);
-  QToolButton *bucket = new QToolButton;
+  QWidget *options = new QWidget;
+  QWidget *modes = new QWidget;
+  static constexpr int controlHeight = 36;
+  QScrollArea *toolScroll = new QScrollArea;
+  QToolButton *previousOptions = new QToolButton, *nextOptions = new QToolButton;
+  struct BrushSettings {
+    int size = 24, opacity = 100, feather = 0;
+  };
+  QMap<int, BrushSettings> brushSettings{{Canvas::Paintbrush, {24, 100, 60}}};
+  struct GrayPicker : QSlider {
+    GrayPicker() : QSlider(Qt::Horizontal) {}
+    void pick(QMouseEvent *e) {
+      setValue(QStyle::sliderValueFromPosition(minimum(), maximum(),
+               qRound(e->position().x()) - 5, width() - 10));
+    }
+    void mousePressEvent(QMouseEvent *e) override {
+      if (e->button() == Qt::LeftButton) {
+        setSliderDown(true);
+        pick(e);
+      }
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+      if (isSliderDown())
+        pick(e);
+    }
+    void mouseReleaseEvent(QMouseEvent *e) override {
+      if (isSliderDown()) {
+        pick(e);
+        setSliderDown(false);
+      }
+    }
+  };
+  QSlider *graySlider = new GrayPicker;
+  QToolButton *currentColor = new QToolButton, *backColor = new QToolButton;
+  QMenu *picker = nullptr;
+  bool editingBackground = false;
+  void changeColors(bool reset) {
+    auto &front = c->paintColor(false);
+    auto &back = c->paintColor(true);
+    if (reset) {
+      front = 0;
+      back = 255;
+    } else {
+      swap(front, back);
+    }
+    updateBrushColor();
+  }
   QWidget *paletteStrip = new QWidget;
   QGridLayout *colors = new QGridLayout(paletteStrip);
   QList<QToolButton *> tones;
-  void setBrushGray(QColor color) {
-    if (color.isValid()) {
-      c->brushGray = qGray(color.rgb());
-      updateBrushColor();
-    }
+  static QIcon colorIcon(QColor color) {
+    QPixmap swatch(18, 18);
+    swatch.fill(Qt::white);
+    QPainter p(&swatch);
+    if (color.alpha() < 255)
+      for (int y = 0; y < 18; y += 6)
+        for (int x = 0; x < 18; x += 6)
+          if ((x + y) % 12)
+            p.fillRect(x, y, 6, 6, Qt::lightGray);
+    p.fillRect(swatch.rect(), color);
+    p.end();
+    return QIcon(swatch);
   }
   void updateBrushColor() {
-    if (!rows.contains("Color"))
+    c->update();
+    if (!picker)
       return;
-    rows["Color"]->setVisible(c->tool == 2);
-    if (c->tool != 2)
-      return;
+    for (bool background : {false, true}) {
+      int value = c->brushValue(background);
+      QString tone = QString("Gray %1").arg(value);
+      auto swatch = background ? backColor : currentColor;
+      swatch->setIcon(colorIcon(QColor(value, value, value)));
+      swatch->setToolTip((background ? "Background · " : "Foreground · ") + tone);
+    }
     const int count = c->brushSteps();
-    const int gray = c->brushValue();
+    const int gray = c->brushValue(editingBackground);
     const bool palette = count <= 16;
     graySlider->setVisible(!palette);
-    bucket->setVisible(!palette);
     paletteStrip->setVisible(palette);
     if (!palette) {
       QSignalBlocker blocker(graySlider);
       graySlider->setRange(0, count - 1);
       graySlider->setValue(qRound(gray * (count - 1) / 255.));
-      bucket->setIcon(toolIcon(9, QColor(gray, gray, gray)));
-      bucket->setToolTip(QString("Choose a color · Gray %1 of 255").arg(gray));
       return;
     }
-    const int columns = count > 8 && width() < 830 ? (count + 1) / 2 : count;
+    const int columns = min(count, 8);
     for (int i = 0; i < tones.size(); ++i) {
       auto cell = tones[i];
       cell->setVisible(i < count);
       if (i >= count)
         continue;
       int value = qRound(i * 255. / (count - 1));
-      const QString name =
-          c->stage ? (i ? "Paper" : "Ink") : QString("Gray %1").arg(value);
-      QColor color =
-          c->stage ? d.p[name].value<QColor>() : QColor(value, value, value);
-      QPixmap swatch(18, 18);
-      swatch.fill(Qt::white);
-      QPainter p(&swatch);
-      if (color.alpha() < 255)
-        for (int y = 0; y < 18; y += 6)
-          for (int x = 0; x < 18; x += 6)
-            if ((x + y) % 12)
-              p.fillRect(x, y, 6, 6, Qt::lightGray);
-      p.fillRect(swatch.rect(), color);
-      p.end();
-      cell->setIcon(QIcon(swatch));
-      cell->setFixedSize(columns > 8 || count > columns ? 19 : 23,
-                         count > columns ? 18 : 23);
+      const QString name = QString("Gray %1").arg(value);
+      QColor color(value, value, value);
+      cell->setIcon(colorIcon(color));
+      cell->setFixedSize(26, 26);
       cell->setIconSize(cell->size() - QSize(4, 4));
       cell->setChecked(gray == value);
       cell->setToolTip(name);
@@ -1313,14 +1745,62 @@ struct Studio : QMainWindow {
       colors->addWidget(cell, i / columns, i % columns);
     }
   }
-  void setupColors(QHBoxLayout *layout) {
-    auto row = new QFrame;
-    rows["Color"] = row;
-    row->setObjectName("brushOption");
+  void setupColors() {
+    auto pair = new QWidget;
+    pair->setFixedSize(34, 38);
+    left->addWidget(pair);
+    picker = new QMenu(this);
+    auto row = new QWidget;
     auto line = new QHBoxLayout(row);
-    line->setContentsMargins(7, 3, 4, 3);
-    line->setSpacing(4);
-    line->addWidget(new QLabel("Color"));
+    line->setContentsMargins(7, 6, 7, 6);
+    auto choices = new QWidgetAction(picker);
+    choices->setDefaultWidget(row);
+    picker->addAction(choices);
+    for (bool background : {true, false}) {
+      auto button = background ? backColor : currentColor;
+      button->setParent(pair);
+      button->setAccessibleName(background ? "Background color" : "Foreground color");
+      button->setGeometry(background ? 13 : 0, background ? 15 : 2, 21, 21);
+      button->setIconSize({18, 18});
+      button->setStyleSheet("QToolButton{min-width:0;min-height:0;padding:0;"
+                            "border:1px solid #999;background:#222;}"
+                            "QToolButton:hover{border-color:#69a9e8;}");
+      connect(button, &QToolButton::clicked, this, [this, pair, background] {
+        editingBackground = background;
+        updateBrushColor();
+        picker->popup(pair->mapToGlobal(QPoint(pair->width() + 5, 0)));
+      });
+    }
+    for (bool reset : {false, true}) {
+      auto button = new QToolButton(pair);
+      button->setGeometry(reset ? 0 : 21, reset ? 23 : 2, 13, 13);
+      button->setToolTip(reset ? "Default colors (D)" : "Swap colors (X)");
+      button->setAccessibleName(button->toolTip());
+      button->setStyleSheet("QToolButton{min-width:0;min-height:0;padding:0;"
+                            "border:0;}QToolButton:hover{background:#555;}");
+      QPixmap icon(26, 26);
+      icon.fill(Qt::transparent);
+      icon.setDevicePixelRatio(2);
+      QPainter p(&icon);
+      p.setPen(QPen(Qt::white, 1.2));
+      if (reset) {
+        p.fillRect(5, 5, 7, 7, Qt::white);
+        p.setBrush(Qt::black);
+        p.drawRect(1, 1, 6, 6);
+      } else {
+        p.setRenderHint(QPainter::Antialiasing);
+        p.drawPolyline(QPolygon{{1, 4}, {9, 4}, {9, 12}});
+        p.drawPolyline(QPolygon{{4, 1}, {1, 4}, {4, 7}});
+        p.drawPolyline(QPolygon{{6, 9}, {9, 12}, {12, 9}});
+      }
+      p.end();
+      button->setIcon(icon);
+      button->setIconSize({13, 13});
+      connect(button, &QToolButton::clicked, this, [this, reset] {
+        changeColors(reset);
+        c->setFocus();
+      });
+    }
     line->addWidget(paletteStrip);
     colors->setContentsMargins(0, 0, 0, 0);
     colors->setSpacing(1);
@@ -1334,16 +1814,13 @@ struct Studio : QMainWindow {
       cell->hide();
       tones.append(cell);
       connect(cell, &QToolButton::clicked, this, [this, i] {
-        if (c->stage)
-          c->brushBit = i * 255;
-        else
-          c->brushGray = qRound(i * 255. / (c->brushSteps() - 1));
+        c->paintColor(editingBackground) = qRound(i * 255. / (c->brushSteps() - 1));
         updateBrushColor();
+        picker->close();
       });
     }
-    graySlider->setAccessibleName("Brush gray");
-    graySlider->setMinimumWidth(42);
-    graySlider->setMaximumWidth(130);
+    graySlider->setAccessibleName("Gray");
+    graySlider->setFixedWidth(210);
     graySlider->setStyleSheet(
         "QSlider::groove:horizontal{height:10px;border-radius:3px;"
         "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 black,stop:1 "
@@ -1352,21 +1829,12 @@ struct Studio : QMainWindow {
         "QSlider::handle:horizontal{width:6px;background:white;border:2px "
         "solid #5799e0;margin:-4px 0;}");
     connect(graySlider, &QSlider::valueChanged, this, [this](int value) {
-      c->brushGray = qRound(value * 255. / (c->brushSteps() - 1));
+      c->paintColor(editingBackground) = qRound(value * 255. / (c->brushSteps() - 1));
       updateBrushColor();
     });
-    bucket->setAccessibleName("Choose brush color");
-    bucket->setIconSize(QSize(22, 22));
-    bucket->setStyleSheet("QToolButton{padding:2px;}");
-    connect(bucket, &QToolButton::clicked, this, [this] {
-      int g = c->brushValue();
-      setBrushGray(QColorDialog::getColor(QColor(g, g, g), this,
-                                          "Brush color · converted to gray"));
-    });
+    connect(graySlider, &QSlider::sliderReleased, picker, &QMenu::close);
     line->addWidget(graySlider);
-    line->addWidget(bucket);
-    layout->addWidget(row);
-    row->hide();
+    updateBrushColor();
   }
   QToolButton *shapeButton = new QToolButton;
   QMap<int, Canvas::Shape> shapes;
@@ -1375,46 +1843,77 @@ struct Studio : QMainWindow {
     auto action = shapeButton->menu()->actions().at(shape);
     action->setChecked(true);
     shapeButton->setIcon(action->icon());
-    shapeButton->setToolTip("Brush shape · " + action->text());
+    shapeButton->setToolTip("Shape · " + action->text());
     c->update();
   }
+  QCheckBox *allLayers = new QCheckBox("All Layers");
   QCheckBox *connected = new QCheckBox("Contiguous");
-  QBoxLayout *optionGroups = nullptr;
+  QHBoxLayout *optionGroups = nullptr;
   void showRange() {
     bool bucket = c->tool == Canvas::Bucket;
-    connected->setVisible(!bucket);
+    bool eraser = c->tool == Canvas::Eraser;
+    allLayers->setVisible(eraser);
+    bool soft = eraser || c->tool == Canvas::Paintbrush || c->tool == Canvas::MatchTone;
+    rows["Feather"]->setVisible(soft);
+    QSignalBlocker blocker(connected);
+    connected->setChecked(bucket ? c->fillContiguous : c->contiguous);
     rows["Tolerance"]->setVisible(bucket || c->tool == Canvas::MatchTone ||
-                                  (c->contiguous && !c->stage));
-    rows["Opacity"]->setVisible(!bucket && !c->stage);
-    rows["Brush"]->setVisible(!bucket);
+                                  c->contiguous);
+    rows["Opacity"]->setVisible(!bucket);
+    rows["TipSize"]->setVisible(!bucket);
     shapeButton->setVisible(!bucket);
-    optionGroups->setDirection(width() < 870 && !bucket
-                                   ? QBoxLayout::TopToBottom
-                                   : QBoxLayout::LeftToRight);
+    auto margins = top->layout()->contentsMargins();
+    int available = width() - margins.left() - margins.right() - modes->sizeHint().width() - 4;
+    bool overflow = optionGroups->minimumSize().width() > available;
+    previousOptions->setVisible(overflow);
+    nextOptions->setVisible(overflow);
   }
   void setupOptions() {
-    addToolBarBreak(Qt::TopToolBarArea);
-    addToolBar(Qt::TopToolBarArea, options);
-    options->setMovable(false);
     options->setStyleSheet("QFrame#brushOption {background:#303030; border:1px "
                            "solid #414141; border-radius:6px;}"
                            "QFrame#brushOption QLabel {font-size:12px;}");
-    options->setFloatable(false);
+    auto bar = new QHBoxLayout(options);
+    bar->setContentsMargins(0, 0, 0, 0);
+    bar->setSpacing(2);
+    bar->addWidget(previousOptions);
+    bar->addWidget(toolScroll, 1);
+    bar->addWidget(nextOptions);
+    toolScroll->setFrameShape(QFrame::NoFrame);
+    toolScroll->setWidgetResizable(true);
+    toolScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    toolScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    toolScroll->setFixedHeight(controlHeight);
+    toolScroll->viewport()->setAutoFillBackground(false);
     auto strip = new QWidget;
-    optionGroups = new QBoxLayout(QBoxLayout::LeftToRight, strip);
-    optionGroups->setContentsMargins(0, 0, 0, 0);
-    optionGroups->setSpacing(4);
-    auto layout = new QHBoxLayout;
-    optionGroups->addLayout(layout);
+    toolScroll->setWidget(strip);
+    strip->setAutoFillBackground(false);
+    auto scroll = toolScroll->horizontalScrollBar();
+    for (auto button : {previousOptions, nextOptions}) {
+      bool back = button == previousOptions;
+      button->setArrowType(back ? Qt::LeftArrow : Qt::RightArrow);
+      button->setAccessibleName(back ? "Previous tool options" : "Next tool options");
+      button->setFixedSize(20, controlHeight);
+      button->setAutoRepeat(true);
+      button->setStyleSheet("padding:0;");
+      connect(button, &QToolButton::clicked, this, [scroll, back] {
+        scroll->triggerAction(back ? QAbstractSlider::SliderPageStepSub
+                                   : QAbstractSlider::SliderPageStepAdd);
+      });
+    }
+    auto updateArrows = [this, scroll] {
+      previousOptions->setEnabled(scroll->value() > scroll->minimum());
+      nextOptions->setEnabled(scroll->value() < scroll->maximum());
+    };
+    connect(scroll, &QScrollBar::valueChanged, this, updateArrows);
+    connect(scroll, &QScrollBar::rangeChanged, this, updateArrows);
+    updateArrows();
+    auto layout = new QHBoxLayout(strip);
+    optionGroups = layout;
     layout->setContentsMargins(6, 0, 6, 0);
     layout->setSpacing(5);
-    auto titleFont = toolName->font();
-    titleFont.setBold(true);
-    toolName->setFont(titleFont);
-    toolName->setContentsMargins(0, 0, 12, 0);
-    layout->addWidget(toolName);
+    layout->setSizeConstraint(QLayout::SetMinimumSize);
     auto shapesMenu = new QMenu(shapeButton);
-    shapeButton->setAccessibleName("Brush shape");
+    shapeButton->setAccessibleName("Shape");
     shapeButton->setMenu(shapesMenu);
     shapeButton->setPopupMode(QToolButton::InstantPopup);
     shapeButton->setFixedSize(40, 28);
@@ -1438,29 +1937,38 @@ struct Studio : QMainWindow {
     }
     setShape(Canvas::Circle);
     layout->addWidget(shapeButton);
-    auto option = [this, &layout](QString key, QString label, int minimum,
+    auto option = [this, layout](QString key, QString label, int minimum,
                                   int maximum, int *target) {
       auto row = new QFrame;
       row->setObjectName("brushOption");
+      row->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+      row->setFixedHeight(controlHeight);
       auto line = new QHBoxLayout(row);
-      line->setContentsMargins(7, 3, 4, 3);
+      line->setContentsMargins(4, 2, 3, 2);
       line->setSpacing(4);
       auto slider = new Slider(*target);
       slider->setRange(minimum, maximum);
       slider->setValue(*target);
-      slider->setMaximumWidth(110);
-      slider->setMinimumWidth(18);
+      slider->setMaximumWidth(80);
+      slider->setMinimumWidth(56);
+      slider->setFixedHeight(14);
       auto number = new QSpinBox;
       number->setRange(minimum, maximum);
       number->setValue(*target);
-      number->setFixedWidth(key == "Opacity" ? 58 : 50);
+      bool percent = key == "Opacity" || key == "Feather";
+      number->setFixedWidth(percent ? 58 : 50);
       number->setKeyboardTracking(false);
-      if (key == "Opacity")
+      if (percent)
         number->setSuffix("%");
       number->setAccessibleName(label);
       slider->setAccessibleName(label);
-      line->addWidget(new QLabel(label));
-      line->addWidget(slider);
+      auto track = new QVBoxLayout;
+      track->setSpacing(0);
+      auto caption = new QLabel(label);
+      caption->setBuddy(number);
+      track->addWidget(caption);
+      track->addWidget(slider);
+      line->addLayout(track, 1);
       line->addWidget(number);
       connect(slider, &QSlider::valueChanged, number, &QSpinBox::setValue);
       connect(number, &QSpinBox::valueChanged, slider, &QSlider::setValue);
@@ -1471,19 +1979,24 @@ struct Studio : QMainWindow {
       rows[key] = row;
       layout->addWidget(row);
     };
-    setupColors(layout);
-    option("Brush", "Size", 1, 250, &c->diameter);
+    option("TipSize", "Size", 1, 250, &c->diameter);
     option("Opacity", "Opacity", 1, 100, &c->opacity);
     rows["Opacity"]->setToolTip("Opacity applies once per stroke. Lift and "
                                 "paint again to build up the effect.");
-    layout = new QHBoxLayout;
-    layout->setContentsMargins(6, 0, 6, 0);
-    optionGroups->addLayout(layout);
     connected->setToolTip("Limit each stroke to matching pixels connected to "
                           "its starting point.");
+    option("Feather", "Feather", 0, 100, &c->feather);
+    layout->addWidget(allLayers);
+    connect(allLayers, &QCheckBox::toggled, this, [this](bool checked) {
+      c->eraseAll = checked;
+      c->update();
+    });
     layout->addWidget(connected);
     connect(connected, &QCheckBox::toggled, this, [this](bool checked) {
-      c->contiguous = checked;
+      if (c->tool == Canvas::Bucket)
+        c->fillContiguous = checked;
+      else
+        c->contiguous = checked;
       showRange();
       c->update();
     });
@@ -1492,38 +2005,32 @@ struct Studio : QMainWindow {
         "Maximum difference from the first gray, in levels from 0 to 50. A "
         "new stroke samples a new gray.");
     layout->addStretch();
-    options->addWidget(strip);
     options->hide();
   }
   QList<QAction *> toleranceActions;
-  void selectTool(int i, QString name) {
+  void selectTool(int i) {
     for (auto action : toleranceActions)
       action->setEnabled(i == Canvas::MatchTone);
-    if (c->tool >= 2) {
-      brushSettings[c->tool] = {c->diameter, c->opacity};
+    if (c->painting()) {
+      brushSettings[c->tool] = {c->diameter, c->opacity, c->feather};
       shapes[c->tool] = c->shape;
     }
     setShape(shapes.value(i, Canvas::Circle));
+    c->cancelMove();
     c->tool = i;
     c->sampling = false;
-    bool grayOnly = i == 6 || i == Canvas::MatchTone || i == Canvas::Bucket;
-    if (grayOnly)
-      stage->setCurrentIndex(0);
-    stage->setEnabled(!grayOnly);
-    toolName->setText(name);
     updateBrushColor();
-    auto settings = brushSettings.value(i, {24, 100});
-    rows["Brush"]->findChild<QSpinBox *>()->setValue(settings.first);
-    rows["Opacity"]->findChild<QSpinBox *>()->setValue(settings.second);
+    auto settings = brushSettings.value(i);
+    rows["TipSize"]->findChild<QSpinBox *>()->setValue(settings.size);
+    rows["Opacity"]->findChild<QSpinBox *>()->setValue(settings.opacity);
+    rows["Feather"]->findChild<QSpinBox *>()->setValue(settings.feather);
     showRange();
-    options->setVisible(i >= 2 && !top->isHidden());
+    toolScroll->horizontalScrollBar()->setValue(0);
+    options->setVisible(c->painting() && !top->isHidden());
   }
-  CanvasLegend *legend = new CanvasLegend(c);
-  QAction *legendAction = nullptr;
   QButtonGroup *views = new QButtonGroup(this);
   QSpinBox *W = new QSpinBox, *H = new QSpinBox;
-  QCheckBox *lock = new QCheckBox("Lock ratio"),
-            *enabled = new QCheckBox("Apply corrections");
+  QToolButton *lock = new QToolButton;
   QMap<QString, QSpinBox *> values;
   QMap<QString, QWidget *> rows;
   QMap<QString, QCheckBox *> checks;
@@ -1537,7 +2044,12 @@ struct Studio : QMainWindow {
   QTimer timer;
   int serial = 0, running = 0;
   bool sync = false, dirty = false, busy = false;
-  QList<Doc> undo, redo;
+  struct HistoryEntry {
+    Doc document;
+    // Only a pixel transform changes the marquee as part of an edit.
+    Canvas::Placement before, after;
+  };
+  QList<HistoryEntry> undo, redo;
   QString path, project, lastSetting;
   QElapsedTimer elapsed;
   void saveState(QString setting = {}) {
@@ -1548,21 +2060,19 @@ struct Studio : QMainWindow {
     }
     elapsed.start();
     lastSetting = setting;
-    undo << d;
+    undo.append(HistoryEntry{d, {}, {}});
     redo.clear();
     while (undo.size() > 32)
       undo.removeFirst();
     QSet<qint64> seen;
     qsizetype bytes = 0;
     for (int i = undo.size() - 1; i >= 0; --i) {
-      for (auto images : {undo.at(i).mask, undo.at(i).tools})
-        for (int j = 0; j < 2; ++j) {
-          auto &m = images[j];
-          if (!seen.contains(m.cacheKey())) {
-            seen.insert(m.cacheKey());
-            bytes += m.sizeInBytes();
+      for (auto &layer : undo.at(i).document.layers)
+        for (const auto &image : {layer.image, layer.paint})
+          if (!seen.contains(image.cacheKey())) {
+            seen.insert(image.cacheKey());
+            bytes += image.sizeInBytes();
           }
-        }
       if (bytes > 384 * 1024 * 1024 && i < undo.size() - 1) {
         undo.remove(0, i + 1);
         break;
@@ -1572,12 +2082,6 @@ struct Studio : QMainWindow {
   void refresh() {
     if (d.src.isNull())
       return;
-    bool late = c->f.marked[1] && d.signature != d.key();
-    notice->setText(late ? "Final edits use earlier settings"
-                    : c->f.marked[0] || c->f.marked[1]
-                        ? "Manual edits present   ·   M to view"
-                        : "");
-    notice->setStyleSheet(late ? "color:#ffc070" : "color:#aaa");
     info->setText(QString("  %1 × %2 px     %3    %4")
                       .arg(d.size.width())
                       .arg(d.size.height())
@@ -1608,12 +2112,25 @@ struct Studio : QMainWindow {
         [a = active, b = previous, f = cache] { return ::render(a, b, f); }));
   }
   void history(bool forward) {
+    c->cancelMove();
+    if (c->tool == Canvas::Transform) {
+      c->transformHistory(forward);
+      return;
+    }
     auto &from = forward ? redo : undo;
     auto &to = forward ? undo : redo;
     if (from.empty())
       return;
-    to << d;
-    d = from.takeLast();
+    auto entry = from.takeLast();
+    bool resetView = c->tool == 1 || d.size != entry.document.size ||
+                     d.transform() != entry.document.transform();
+    swap(d, entry.document);
+    auto placement = forward ? entry.after : entry.before;
+    to.append(std::move(entry));
+    if (resetView)
+      geometry();
+    if (!placement.rect.isEmpty())
+      restoreMarquee(placement);
     lastSetting.clear();
     populate();
     changed();
@@ -1621,11 +2138,16 @@ struct Studio : QMainWindow {
   void geometry() {
     c->fit = true;
     c->anchored = false;
-    c->clearCrop();
+    c->clearMarquee();
+    if (c->tool == 1 || c->tool >= Canvas::Marquee)
+      left->actions().first()->trigger();
+    else
+      c->clearCrop();
     c->scaleFit();
   }
   void populate() {
     sync = true;
+    refreshLayers();
     W->setValue(d.size.width());
     H->setValue(d.size.height());
     for (auto k : values.keys())
@@ -1638,9 +2160,6 @@ struct Studio : QMainWindow {
           ";border:1px solid #888");
     channel->setCurrentIndex(d.p["Channel"].toInt());
     method->setCurrentIndex(d.p["Method"].toInt());
-    enabled->setText(c->stage ? "Apply after-dither edits"
-                              : "Apply pre-dither edits");
-    enabled->setChecked(d.enabled[c->stage]);
     sync = false;
     updateBrushColor();
     visibility();
@@ -1751,6 +2270,578 @@ struct Studio : QMainWindow {
     connect(b, &QCheckBox::toggled, this,
             [this, key](bool on) { set(key, on); });
   }
+  QListWidget *layerList = new QListWidget;
+  QSlider *layerOpacity = new QSlider(Qt::Horizontal);
+  QSpinBox *layerPercent = new QSpinBox;
+  QPushButton *removeLayer = nullptr;
+  bool reordering = false;
+
+  void finishLayerInteraction() {
+    c->cancelMove();
+    if (c->tool == Canvas::Transform)
+      left->actions().first()->trigger();
+    c->anchored = false;
+    c->preview = {};
+    lastSetting.clear();
+  }
+  void refreshThumbnails() {
+    if (layerList->parentWidget()->isHidden() || d.src.isNull())
+      return;
+    QSignalBlocker block(layerList);
+    auto size = d.size.scaled(44, 34, Qt::KeepAspectRatio).expandedTo({1, 1});
+    auto view = d.transform() * QTransform::fromScale(double(size.width()) / d.size.width(),
+                                                      double(size.height()) / d.size.height());
+    for (int row = 0; row < layerList->count(); ++row) {
+      int i = layerList->count() - 1 - row;
+      auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(i);
+      QPixmap thumb(size);
+      thumb.fill(Qt::transparent);
+      QPainter p(&thumb);
+      Canvas::drawChecker(p, QRectF(thumb.rect()));
+      if (layer.tone.target == ToneAlpha::Off) {
+        layer.draw(p, view, true);
+      } else {
+        QImage image(size, QImage::Format_ARGB32_Premultiplied);
+        image.fill(0);
+        QPainter group(&image);
+        layer.draw(group, view, true);
+        group.end();
+        layer.tone.apply(image);
+        p.drawImage(0, 0, image);
+        p.fillRect(0, 0, 14, 14, Qt::black);
+        p.setPen(Qt::white);
+        p.drawText(QRect(0, 0, 14, 14), Qt::AlignCenter, "α");
+      }
+      p.end();
+      layerList->item(row)->setIcon(QIcon(thumb));
+    }
+  }
+  void syncLayerOpacity() {
+    QSignalBlocker sliderBlock(layerOpacity), spinBlock(layerPercent);
+    int value = d.layers.isEmpty() ? 100 : d.layers.at(d.selected).opacity;
+    layerOpacity->setValue(value);
+    layerPercent->setValue(value);
+  }
+  void refreshLayers() {
+    if (!removeLayer)
+      return;
+    QSignalBlocker block(layerList);
+    layerList->clear();
+    if (d.src.isNull())
+      return;
+    int count = max(1, int(d.layers.size()));
+    for (int i = count - 1; i >= 0; --i) {
+      auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(i);
+      auto item = new QListWidgetItem(layer.name, layerList);
+      item->setFlags((item->flags() | Qt::ItemIsEditable | Qt::ItemIsUserCheckable)
+                     & ~Qt::ItemIsDropEnabled);
+      item->setCheckState(layer.visible ? Qt::Checked : Qt::Unchecked);
+      if (layer.tone.target != ToneAlpha::Off)
+        item->setToolTip(layer.tone.target == ToneAlpha::White ? "Remove White" : "Remove Black");
+      item->setSizeHint({0, 40});
+    }
+    layerList->setCurrentRow(count - 1 - d.selected);
+    removeLayer->setEnabled(count > 1);
+    syncLayerOpacity();
+    refreshThumbnails();
+  }
+  void addLayer(Layer layer) {
+    finishLayerInteraction();
+    saveState();
+    d.ensureLayers();
+    d.layers.insert(++d.selected, layer);
+    refreshLayers();
+    changed();
+  }
+  QMap<int, QAction *> toolActions;
+  QAction *marqueeAction = nullptr, *transformAction = nullptr;
+  QUuid clipboardOrigin;
+  static constexpr auto layerOriginType = "application/x-ditherstudio-selection";
+  void copyLayerSelection(bool cut) {
+    if (d.src.isNull() || c->marquee.isEmpty() || c->tool == Canvas::Transform)
+      return;
+    const auto region = c->selectedPixels();
+    const auto bounds = region.boundingRect().toAlignedRect().intersected(QRect({}, d.size));
+    if (bounds.isEmpty())
+      return;
+    auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(d.selected);
+    if (!layer.visible)
+      return;
+    QImage pixels(bounds.size(), QImage::Format_ARGB32_Premultiplied);
+    if (pixels.isNull())
+      return;
+    pixels.fill(0);
+    {
+      QPainter p(&pixels);
+      p.translate(-bounds.topLeft());
+      p.setClipPath(region);
+      layer.draw(p, d.transform(), true);
+    }
+    layer.tone.apply(pixels);
+    QByteArray placement;
+    QDataStream stream(&placement, QIODevice::WriteOnly);
+    stream << clipboardOrigin << bounds.topLeft();
+    auto data = new QMimeData;
+    data->setImageData(pixels);
+    data->setData(layerOriginType, placement);
+    QApplication::clipboard()->setMimeData(data);
+    if (!cut)
+      return;
+    layer.eraseRegion(d.transform(), region);
+    saveState();
+    d.ensureLayers();
+    d.layers[d.selected] = layer;
+    refreshLayers();
+    changed();
+    c->setFocus();
+  }
+  void pasteImage(bool newDocument) {
+    auto clipboard = QApplication::clipboard();
+    auto image = clipboard->image();
+    if (image.isNull())
+      return;
+    image.setDevicePixelRatio(1);
+    if (newDocument || d.src.isNull()) {
+      openDocument({}, image);
+      return;
+    }
+    QPoint origin((d.size.width() - image.width()) / 2,
+                  (d.size.height() - image.height()) / 2);
+    if (auto data = clipboard->mimeData(); data && data->hasFormat(layerOriginType)) {
+      QDataStream stream(data->data(layerOriginType));
+      QUuid document;
+      QPoint point;
+      stream >> document >> point;
+      if (stream.status() == QDataStream::Ok && document == clipboardOrigin)
+        origin = point;
+    }
+    placeImage(image, "Pasted Layer", origin);
+    c->setFocus();
+  }
+  bool placeImage(QImage image, const QString &name, QPoint origin) {
+    if (image.isNull())
+      return false;
+    if (!validSurface(image.size())) {
+      error("Image exceeds the layer size limit.");
+      return false;
+    }
+    if (image.colorSpace().isValid())
+      image.convertToColorSpace(QColorSpace::SRgb);
+    Layer layer;
+    layer.name = name;
+    layer.image = image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    layer.position.translate(origin.x(), origin.y());
+    layer.position *= d.transform().inverted();
+    c->clearMarquee();
+    addLayer(layer);
+    return true;
+  }
+  void importLayer(const QString &file) {
+    if (file.isEmpty())
+      return;
+    auto image = readImage(file);
+    if (!placeImage(image, QFileInfo(file).completeBaseName(),
+                    {(d.size.width() - image.width()) / 2,
+                     (d.size.height() - image.height()) / 2}))
+      return;
+    transformAction->trigger();
+    // Keep the handles reachable on oversize imports by zooming the view only.
+    if (c->tool == Canvas::Transform) {
+      auto bounds = c->selection.united(QRect({}, d.size));
+      double fitZoom = min((c->width() - 56.) / bounds.width(),
+                           (c->height() - 56.) / bounds.height());
+      if (c->zoom > fitZoom || !c->offset.isNull()) {
+        c->offset = {};
+        c->setZoom(min(c->zoom, fitZoom), QPointF(c->width(), c->height()) / 2);
+      }
+    }
+  }
+  QMenu *layerMenu = new QMenu("&Layer", this);
+  void editTone(ToneAlpha::Target target) {
+    if (d.src.isNull())
+      return;
+    finishLayerInteraction();
+    const Doc before = d;
+    d.ensureLayers();
+    const auto original = d.layers.at(d.selected).tone;
+    auto effect = original;
+    effect.target = target;
+    if (target == ToneAlpha::Off) {
+      effect = {};
+    } else {
+      QDialog dialog(this);
+      dialog.setWindowTitle(target == ToneAlpha::White ? "Remove White" : "Remove Black");
+      auto layout = new QVBoxLayout(&dialog);
+      auto preview = new QLabel;
+      preview->setAlignment(Qt::AlignCenter);
+      layout->addWidget(preview);
+      auto form = new QFormLayout;
+      layout->addLayout(form);
+      auto mode = new QComboBox;
+      mode->addItems({"Gradual", "Hard Cut"});
+      mode->setCurrentIndex(effect.hard);
+      form->addRow("Mode", mode);
+      auto range = new QHBoxLayout;
+      auto slider = new QSlider(Qt::Horizontal);
+      auto number = new QSpinBox;
+      slider->setRange(0, 255);
+      number->setRange(0, 255);
+      slider->setValue(effect.threshold);
+      number->setValue(effect.threshold);
+      range->addWidget(slider);
+      range->addWidget(number);
+      form->addRow("Threshold", range);
+      auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+      layout->addWidget(buttons);
+      connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+      connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+      connect(slider, &QSlider::valueChanged, number, &QSpinBox::setValue);
+      connect(number, &QSpinBox::valueChanged, slider, &QSlider::setValue);
+
+      // Isolate the active layer so white on white is still visible in the dialog.
+      QSize box(300, 148);
+      auto size = d.size.scaled(box, Qt::KeepAspectRatio).expandedTo({1, 1});
+      QImage sample(size, QImage::Format_ARGB32_Premultiplied);
+      sample.fill(0);
+      QPainter painter(&sample);
+      auto view = d.transform() * QTransform::fromScale(double(size.width()) / d.size.width(),
+                                                      double(size.height()) / d.size.height());
+      d.layers.at(d.selected).draw(painter, view, true);
+      painter.end();
+      auto updatePreview = [&] {
+        effect.hard = mode->currentIndex() == 1;
+        effect.threshold = number->value();
+        auto image = sample;
+        effect.apply(image);
+        QPixmap tile(box);
+        tile.fill(Qt::transparent);
+        QPainter p(&tile);
+        QRect rect(QPoint(), size);
+        rect.moveCenter(tile.rect().center());
+        Canvas::drawChecker(p, rect);
+        p.drawImage(rect.topLeft(), image);
+        p.end();
+        preview->setPixmap(tile);
+        d.layers[d.selected].tone = effect;
+        changed(false);
+      };
+      connect(mode, &QComboBox::currentIndexChanged, &dialog, updatePreview);
+      connect(number, &QSpinBox::valueChanged, &dialog, updatePreview);
+      updatePreview();
+      if (!dialog.exec())
+        effect = original;
+    }
+    d = before;
+    if (effect != original) {
+      saveState();
+      d.ensureLayers();
+      d.layers[d.selected].tone = effect;
+      refreshLayers();
+    }
+    changed(effect != original);
+    c->setFocus();
+  }
+  bool gaussianDialog(Layer &layer, const QPainterPath &region) {
+    QDialog dialog(this);
+    dialog.setWindowTitle("Gaussian Blur");
+    auto layout = new QVBoxLayout(&dialog);
+    auto row = new QHBoxLayout;
+    auto slider = new QSlider(Qt::Horizontal);
+    auto number = new QSpinBox;
+    slider->setMinimumWidth(180);
+    slider->setRange(1, 50);
+    number->setRange(slider->minimum(), slider->maximum());
+    number->setSuffix(" px");
+    slider->setValue(3);
+    number->setValue(slider->value());
+    slider->setAccessibleName("Radius");
+    number->setAccessibleName("Radius");
+    row->addWidget(new QLabel("Radius"));
+    row->addWidget(slider);
+    row->addWidget(number);
+    layout->addLayout(row);
+    auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(slider, &QSlider::valueChanged, number, &QSpinBox::setValue);
+    connect(number, &QSpinBox::valueChanged, slider, &QSlider::setValue);
+
+    const Doc before = d;
+    const auto view = d.transform();
+    QFutureWatcher<Layer> job;
+    QTimer debounce;
+    debounce.setSingleShot(true);
+    debounce.setInterval(40);
+    int runningRadius = 0, shownRadius = 0;
+    bool accepting = false;
+    auto start = [&] {
+      if (runningRadius || shownRadius == slider->value())
+        return;
+      runningRadius = slider->value();
+      job.setFuture(QtConcurrent::run([source = layer, view, region, radius = runningRadius]() mutable {
+        if (!source.filter(Filter::GaussianBlur, view, region, radius))
+          return Layer{};
+        return source;
+      }));
+    };
+    connect(&job, &QFutureWatcher<Layer>::finished, &dialog, [&] {
+      const int radius = runningRadius;
+      runningRadius = 0;
+      if (radius != slider->value()) {
+        start();
+        return;
+      }
+      auto result = job.result();
+      if (result.image.isNull() && result.paint.isNull()) {
+        dialog.reject();
+        return;
+      }
+      d.ensureLayers();
+      d.layers[d.selected] = result;
+      shownRadius = radius;
+      if (accepting)
+        dialog.accept();
+      else
+        changed(false);
+    });
+    connect(&debounce, &QTimer::timeout, &dialog, start);
+    connect(slider, &QSlider::valueChanged, &dialog, [&] { debounce.start(); });
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+      if (shownRadius == slider->value()) {
+        dialog.accept();
+        return;
+      }
+      accepting = true;
+      slider->setEnabled(false);
+      number->setEnabled(false);
+      buttons->button(QDialogButtonBox::Ok)->setEnabled(false);
+      start();
+    });
+    dialog.adjustSize();
+    dialog.move(mapToGlobal(QPoint(width() - dialog.width() - 12, top->height() + 16)));
+    debounce.start();
+    bool accepted = dialog.exec() == QDialog::Accepted;
+    if (accepted)
+      layer = d.layers.at(d.selected);
+    d = before;
+    if (!accepted && shownRadius)
+      changed(false);
+    return accepted;
+  }
+  void applyFilter(Filter effect) {
+    if (d.src.isNull() || c->tool == Canvas::Transform)
+      return;
+    auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(d.selected);
+    auto region = c->marquee.isEmpty() ? QPainterPath() : c->selectedPixels();
+    if (!layer.visible || (!c->marquee.isEmpty() && region.isEmpty()))
+      return;
+    if (effect == Filter::GaussianBlur) {
+      if (!gaussianDialog(layer, region))
+        return;
+    } else if (!layer.filter(effect, d.transform(), region))
+      return;
+    finishLayerInteraction();
+    saveState();
+    d.ensureLayers();
+    d.layers[d.selected] = layer;
+    changed();
+    c->setFocus();
+  }
+  enum class Orientation { Clockwise, Counterclockwise, HalfTurn, Horizontal, Vertical };
+  void orient(bool layerOnly, Orientation op) {
+    if (d.src.isNull())
+      return;
+    int turns = op == Orientation::Clockwise ? 1 : op == Orientation::Counterclockwise ? 3
+              : op == Orientation::HalfTurn ? 2 : 0;
+    if (layerOnly) {
+      auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(d.selected);
+      auto bounds = layer.bounds(d.transform());
+      if (bounds.isEmpty())
+        return;
+      auto center = QRectF(bounds).center();
+      QTransform matrix;
+      matrix.translate(center.x(), center.y());
+      if (turns)
+        matrix.rotate(90 * turns);
+      else
+        matrix.scale(op == Orientation::Horizontal ? -1 : 1,
+                     op == Orientation::Vertical ? -1 : 1);
+      matrix.translate(-center.x(), -center.y());
+      // Opposite-parity dimensions need a half-pixel adjustment after a quarter turn.
+      if ((turns % 2) && ((bounds.width() + bounds.height()) % 2)) {
+        double snap = bounds.width() % 2 ? .5 : -.5;
+        matrix *= QTransform::fromTranslate(snap, -snap);
+      }
+      layer.transformContent(d.transform(), matrix, {});
+      finishLayerInteraction();
+      saveState();
+      d.ensureLayers();
+      d.layers[d.selected] = layer;
+      refreshLayers();
+    } else {
+      saveState();
+      if (turns) {
+        d.turn = (d.turn + turns) % 4;
+        if (turns % 2)
+          d.size.transpose();
+      } else {
+        // Flip in screen coordinates even after a quarter turn.
+        bool &axis = (op == Orientation::Vertical) != bool(d.turn % 2) ? d.flipY : d.flipX;
+        axis = !axis;
+      }
+      geometry();
+      populate();
+    }
+    changed();
+    c->setFocus();
+  }
+  void orientationMenu(QMenu *menu, bool layerOnly) {
+    QString target = layerOnly ? "Layer" : "Image";
+    auto rotation = menu->addMenu("Rotate " + target);
+    auto action = [this, layerOnly](QMenu *parent, QString title, Orientation op) {
+      parent->addAction(title, this, [this, layerOnly, op] { orient(layerOnly, op); });
+    };
+    action(rotation, "90° Clockwise", Orientation::Clockwise);
+    action(rotation, "90° Counterclockwise", Orientation::Counterclockwise);
+    action(rotation, "180°", Orientation::HalfTurn);
+    action(menu, "Flip " + target + " Horizontal", Orientation::Horizontal);
+    action(menu, "Flip " + target + " Vertical", Orientation::Vertical);
+  }
+  void setupLayers() {
+    group("Layers", false);
+    auto header = static_cast<QToolButton *>(side->itemAt(side->count() - 2)->widget());
+    connect(header, &QToolButton::toggled, this, [this](bool open) {
+      if (open)
+        refreshThumbnails();
+    });
+    auto opacity = line();
+    opacity->addWidget(new QLabel("Opacity"));
+    layerOpacity->setRange(0, 100);
+    layerOpacity->setAccessibleName("Layer opacity");
+    layerPercent->setRange(0, 100);
+    layerPercent->setSuffix("%");
+    layerPercent->setKeyboardTracking(false);
+    opacity->addWidget(layerOpacity, 1);
+    opacity->addWidget(layerPercent);
+    layerList->setAccessibleName("Layers");
+    layerList->setFixedHeight(164);
+    layerList->setIconSize({44, 34});
+    layerList->setDragDropMode(QAbstractItemView::InternalMove);
+    layerList->setDefaultDropAction(Qt::MoveAction);
+    layerList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    section->addWidget(layerList);
+    auto actions = line();
+    actions->setSpacing(3);
+    auto add = button(actions, "+", [this] {
+      Layer layer;
+      layer.name = QString("Layer %1").arg(layerList->count() + 1);
+      addLayer(layer);
+    });
+    add->setToolTip("Add layer");
+    auto importButton = button(actions, "Import", [this] {
+      importLayer(QFileDialog::getOpenFileName(this, "Import image as layer", {},
+          "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All files (*)"));
+    });
+    auto duplicate = button(actions, "Duplicate", [this] {
+      auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(d.selected);
+      layer.name += " copy";
+      addLayer(layer);
+    });
+    removeLayer = button(actions, "−", [this] {
+      if (d.layers.size() <= 1)
+        return;
+      // On macOS clicking a button can leave Undo routed to the last editor.
+      c->setFocus(Qt::OtherFocusReason);
+      finishLayerInteraction();
+      saveState();
+      d.layers.removeAt(d.selected);
+      d.selected = min(d.selected, int(d.layers.size()) - 1);
+      refreshLayers();
+      changed();
+    });
+    removeLayer->setToolTip("Delete layer");
+    layerMenu->addAction("New Layer", add, &QPushButton::click);
+    layerMenu->addAction("Import Image…", importButton, &QPushButton::click);
+    layerMenu->addAction("Duplicate Layer", duplicate, &QPushButton::click);
+    auto remove = layerMenu->addAction("Delete Layer", removeLayer, &QPushButton::click);
+    layerMenu->addSeparator();
+    orientationMenu(layerMenu, true);
+    layerMenu->addSeparator();
+    layerMenu->addAction("Remove White…", this, [this] { editTone(ToneAlpha::White); });
+    layerMenu->addAction("Remove Black…", this, [this] { editTone(ToneAlpha::Black); });
+    auto reset = layerMenu->addAction("Reset Tone to Alpha", this,
+                                      [this] { editTone(ToneAlpha::Off); });
+    auto syncMenu = [this, remove, reset] {
+      for (auto action : layerMenu->actions())
+        action->setEnabled(!d.src.isNull());
+      remove->setEnabled(d.layers.size() > 1);
+      reset->setEnabled(!d.layers.isEmpty() && d.layers.at(d.selected).tone.target != ToneAlpha::Off);
+    };
+    connect(layerMenu, &QMenu::aboutToShow, this, syncMenu);
+    layerList->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(layerList, &QListWidget::customContextMenuRequested, this,
+            [this, syncMenu](QPoint point) {
+      auto item = layerList->itemAt(point);
+      if (!item)
+        return;
+      layerList->setCurrentItem(item);
+      syncMenu();
+      QMenu menu(this);
+      menu.addActions(layerMenu->actions());
+      menu.exec(layerList->viewport()->mapToGlobal(point));
+    });
+    connect(layerPercent, &QSpinBox::valueChanged, layerOpacity, &QSlider::setValue);
+    connect(layerOpacity, &QSlider::valueChanged, this, [this](int value) {
+      if (c->tool == Canvas::Transform)
+        finishLayerInteraction();
+      saveState("Layer opacity");
+      d.ensureLayers();
+      d.layers[d.selected].opacity = value;
+      syncLayerOpacity();
+      changed();
+    });
+    connect(layerList, &QListWidget::currentRowChanged, this, [this](int row) {
+      if (row < 0 || reordering)
+        return;
+      finishLayerInteraction();
+      d.selected = layerList->count() - 1 - row;
+      syncLayerOpacity();
+      c->update();
+    });
+    connect(layerList, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
+      if (reordering)
+        return;
+      int i = layerList->count() - 1 - layerList->row(item);
+      auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(i);
+      QString name = item->text().trimmed();
+      if (name.isEmpty())
+        name = layer.name;
+      bool visible = item->checkState() == Qt::Checked;
+      QSignalBlocker block(layerList);
+      item->setText(name);
+      if (name == layer.name && visible == layer.visible)
+        return;
+      finishLayerInteraction();
+      saveState();
+      d.ensureLayers();
+      d.layers[i].name = name;
+      d.layers[i].visible = visible;
+      changed();
+    });
+    connect(layerList->model(), &QAbstractItemModel::rowsAboutToBeMoved, this,
+            [this] { reordering = true; });
+    connect(layerList->model(), &QAbstractItemModel::rowsMoved, this,
+            [this](const QModelIndex &, int start, int, const QModelIndex &, int dest) {
+      finishLayerInteraction();
+      saveState();
+      int last = layerList->count() - 1;
+      d.selected = last - (dest > start ? dest - 1 : dest);
+      d.layers.move(last - start, d.selected);
+      reordering = false;
+      syncLayerOpacity();
+      changed();
+    });
+  }
   void controls() {
     auto body = new QWidget;
     body->setLayout(side);
@@ -1768,13 +2859,28 @@ struct Studio : QMainWindow {
         "100% samples at half width and height before dithering. Output "
         "dimensions stay the same.");
     auto l = line();
+    l->setSpacing(4);
+    lock->setCheckable(true);
+    lock->setChecked(true);
+    lock->setAccessibleName("Lock aspect ratio");
+    lock->setToolTip("Lock aspect ratio");
+    lock->setFixedSize(24, 28);
+    lock->setStyleSheet("QToolButton { padding:0; }");
+    lock->setIcon(ratioLockIcon());
+    lock->setIconSize({18, 18});
     for (auto n : {W, H}) {
       n->setRange(1, 32000);
+      n->setAccessibleName(n == W ? "Width in pixels" : "Height in pixels");
       n->setSuffix(" px");
-      l->addWidget(n);
-      connect(n, &QSpinBox::editingFinished, this, [this, n] {
-        if (!lock->isChecked())
+      n->setMinimumWidth(64);
+      n->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+      l->addWidget(n, 1);
+      if (n == W)
+        l->addWidget(lock);
+      connect(n, &QSpinBox::valueChanged, this, [this, n] {
+        if (sync || !lock->isChecked() || d.size.isEmpty())
           return;
+        QSignalBlocker block(n == W ? H : W);
         double ratio = double(d.size.width()) / d.size.height();
         if (n == W)
           H->setValue(round(W->value() / ratio));
@@ -1782,10 +2888,15 @@ struct Studio : QMainWindow {
           W->setValue(round(H->value() * ratio));
       });
     }
-    lock->setChecked(true);
-    l = line();
-    l->addWidget(lock);
+    connect(lock, &QToolButton::toggled, this, [this](bool locked) {
+      if (locked && !d.size.isEmpty()) {
+        QSignalBlocker block(H);
+        H->setValue(qRound(double(W->value()) * d.size.height() / d.size.width()));
+      }
+    });
     button(l, "Resize", [this] {
+      if (d.size == QSize(W->value(), H->value()))
+        return;
       if (1LL * W->value() * H->value() > 64000000) {
         error("Maximum output is 64 megapixels.");
         return;
@@ -1795,54 +2906,6 @@ struct Studio : QMainWindow {
       geometry();
       changed();
     });
-    auto ratios = new QComboBox;
-    ratios->addItems({"Free crop", "Square", "4 : 3", "3 : 2", "16 : 9",
-                      "3 : 4", "2 : 3", "9 : 16"});
-    section->addWidget(ratios);
-    connect(ratios, &QComboBox::currentIndexChanged, this, [this](int i) {
-      double r[] = {0, 1, 4. / 3, 1.5, 16. / 9, .75, 2. / 3, 9. / 16};
-      c->aspect = r[i];
-      c->constrain();
-      c->update();
-    });
-    l = line();
-    auto applyCrop = button(l, "Crop", [this] { crop(); });
-    applyCrop->setObjectName("applyCrop");
-    applyCrop->setStyleSheet(R"(
-      QPushButton:disabled { background:#363636; color:#888; }
-      QPushButton:enabled { background:#69a9e8; color:#101820; }
-      QPushButton:enabled:hover { background:#86bdf4; }
-      QPushButton:enabled:pressed { background:#508dcc; }
-    )");
-    applyCrop->setEnabled(false);
-    c->cropAvailable = [applyCrop](bool valid) {
-      applyCrop->setEnabled(valid);
-    };
-    button(l, "Reset", [this] {
-      saveState();
-      d.crop = d.src.rect();
-      d.size = d.turn % 2 ? d.crop.size().transposed() : d.crop.size();
-      geometry();
-      populate();
-      changed();
-    });
-    l = line();
-    button(l, "Rotate 90°", [this] {
-      saveState();
-      d.turn = (d.turn + 1) % 4;
-      d.size.transpose();
-      geometry();
-      populate();
-      changed();
-    });
-    for (int i : {0, 1})
-      button(l, i ? "Flip V" : "Flip H", [this, i] {
-        saveState();
-        bool &b = (i ^ (d.turn % 2)) ? d.flipY : d.flipX;
-        b = !b;
-        geometry();
-        changed();
-      });
     channel->addItems(
         {"Luminance", "Average", "Red", "Green", "Blue", "RGB mixer"});
     section->addWidget(channel);
@@ -1850,9 +2913,40 @@ struct Studio : QMainWindow {
             [this](int i) { set("Channel", i); });
     for (auto k : {"Red", "Green", "Blue"})
       slider(k, 0, 150);
-    check("Invert", "Invert grayscale");
-    checks["Invert"]->setToolTip("Reverse light and dark after levels, before "
-                                 "texture cleanup and dithering.");
+    auto colors = new QGridLayout;
+    colors->setVerticalSpacing(3);
+    section->addLayout(colors);
+    auto addField = [colors](int column, QString title, QWidget *field) {
+      auto label = new QLabel(title);
+      label->setBuddy(field);
+      field->setAccessibleName(title);
+      field->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+      field->setFixedHeight(28);
+      colors->setColumnStretch(column, 1);
+      colors->addWidget(label, 0, column);
+      colors->addWidget(field, 1, column);
+    };
+    auto grays = new QSpinBox;
+    grays->setRange(2, 256);
+    grays->setKeyboardTracking(false);
+    values["Tones"] = grays;
+    addField(0, "Grays", grays);
+    connect(grays, &QSpinBox::valueChanged, this, [this](int n) { set("Tones", n); });
+    for (QString key : {"Ink", "Paper"}) {
+      auto swatch = new QPushButton;
+      swatches[key] = swatch;
+      addField(key == "Ink" ? 1 : 2, key, swatch);
+      connect(swatch, &QPushButton::clicked, this, [this, key] {
+        auto color = QColorDialog::getColor(d.p[key].value<QColor>(), this, key,
+                                            QColorDialog::ShowAlphaChannel);
+        if (color.isValid() && color != d.p[key].value<QColor>()) {
+          saveState();
+          d.p[key] = color;
+          populate();
+          changed();
+        }
+      });
+    }
     group("Levels", true);
     section->addWidget(hist);
     l = line();
@@ -1943,7 +3037,7 @@ struct Studio : QMainWindow {
     c->pick = [this](int i, int v) {
       set(i == 1 ? "Black" : "White", i == 1 ? min(254, v) : max(1, v));
     };
-    group("Tone", false);
+    group("Tone && Texture", false);
     auto tabs = new QTabWidget;
     tabs->setObjectName("toneTabs");
     auto easy = new QWidget;
@@ -1967,10 +3061,15 @@ struct Studio : QMainWindow {
     simple->addWidget(
         new ToneRange(values["Shadows"], values["Highlights"], true));
     simple->addStretch();
-    group("Texture", false);
+    auto texture = new QWidget;
+    tabs->addTab(texture, "Texture");
+    section = new QVBoxLayout(texture);
+    section->setContentsMargins(4, 6, 4, 6);
+    section->setSpacing(5);
     slider("Smooth", 0, 5);
     slider("Edge", 0, 5, nullptr, "Edge aware");
     check("Median", "Despeckle");
+    section->addStretch();
     group("Dither", true);
     method->setFocusPolicy(Qt::StrongFocus);
     method->setAccessibleName("Dither pattern");
@@ -1984,95 +3083,22 @@ struct Studio : QMainWindow {
         },
         Qt::QueuedConnection);
     method->addItems(methods);
-    section->addWidget(method);
+    auto patternRow = line();
+    patternRow->addWidget(method, 1);
+    auto compare = button(patternRow, "•••", [this] { browse(); });
+    compare->setObjectName("comparePatterns");
+    compare->setAccessibleName("Compare patterns");
+    compare->setToolTip("Compare patterns (P)");
+    compare->setFixedSize(32, method->sizeHint().height());
+    compare->setStyleSheet("padding:0;");
     connect(method, &QComboBox::currentIndexChanged, this,
             [this](int i) { set("Method", i); });
-    button(section, "Compare patterns…", [this] { browse(); });
     slider("Size", 1, 48);
     slider("Angle", -90, 90);
     slider("Strength", 0, 100, nullptr, "Strength %");
     slider("Threshold", 1, 255);
     check("Serpentine", "Serpentine scan");
-    group("Cleanup", false);
-    stage->addTab("Before dithering");
-    stage->addTab("After dithering");
-    stage->setTabToolTip(0, "Paint or restore grayscale corrections before the "
-                            "dither pattern is generated.");
-    stage->setTabToolTip(1, "Paint or restore individual black and white "
-                            "pixels in the final pattern.");
-    stage->setExpanding(true);
-    stage->setUsesScrollButtons(false);
-    stage->setStyleSheet(
-        "QTabBar::tab {padding:5px 3px; "
-        "background:palette(button);color:palette(button-text);} "
-        "QTabBar::tab:selected{background:palette(highlight);color:palette("
-        "highlighted-text);}");
-    section->addWidget(stage);
-    connect(stage, &QTabBar::currentChanged, this, [this](int i) {
-      c->stage = i;
-      c->anchored = false;
-      populate();
-      showRange();
-    });
-
-    section->addWidget(enabled);
-    connect(enabled, &QCheckBox::toggled, this, [this](bool on) {
-      if (!sync) {
-        saveState();
-        d.enabled[c->stage] = on;
-        changed();
-      }
-    });
-    button(section, "Clear selected corrections", [this] {
-      saveState();
-      d.mask[c->stage] = {};
-      d.tools[c->stage] = {};
-      if (c->stage)
-        d.signature.clear();
-      changed();
-    });
-    group("Output", false);
-    slider("Tones", 2, 256, nullptr, "Gray levels");
-    rows["Tones"]->setToolTip(
-        "Limit gray shades before dithering. Full keeps all 256 shades.");
-    auto choices = [this](QString key, QStringList names, QList<int> options) {
-      auto row = new QHBoxLayout;
-      row->setSpacing(2);
-      section->addLayout(row);
-      auto spin = values[key];
-      for (int i = 0; i < names.size(); ++i) {
-        int v = options[i];
-        auto b = button(row, names[i], [spin, v] { spin->setValue(v); });
-        b->setStyleSheet("QPushButton{padding:5px 3px;} "
-                         "QPushButton:checked{background:palette(highlight);"
-                         "color:palette(highlighted-text);}");
-        b->setCheckable(true);
-        b->setChecked(spin->value() == v);
-        connect(b, &QPushButton::clicked, b, [b] { b->setChecked(true); });
-        connect(spin, &QSpinBox::valueChanged, b,
-                [b, v](int n) { b->setChecked(n == v); });
-      }
-    };
-    choices("Tones", {"2", "4", "8", "16", "Full"}, {2, 4, 8, 16, 256});
-
-    l = line();
-    for (QString key : {"Ink", "Paper"}) {
-      l->addWidget(new QLabel(key));
-      swatches[key] = button(l, "   ", [this, key] {
-        auto color = QColorDialog::getColor(d.p[key].value<QColor>(), this, key,
-                                            QColorDialog::ShowAlphaChannel);
-        if (color.isValid()) {
-          saveState();
-          d.p[key] = color;
-          populate();
-          changed();
-        }
-      });
-    }
-    button(section, "Copy to clipboard", [this] {
-      if (ready())
-        QApplication::clipboard()->setImage(c->f.result);
-    });
+    setupLayers();
     side->addStretch();
   }
   void error(QString s) { QMessageBox::warning(this, "DitherStudio", s); }
@@ -2085,15 +3111,69 @@ struct Studio : QMainWindow {
     }
     return true;
   }
-  void crop() {
-    if (!c->selection.isValid())
-      return;
+  void restoreMarquee(Canvas::Placement placement) {
+    c->marquee = placement.rect;
+    c->marqueeAngle = placement.degrees;
+    if (c->tool == Canvas::Move)
+      c->update();
+    else
+      marqueeAction->trigger();
+  }
+  bool commitPlacement(const QTransform &matrix, Canvas::Placement destination) {
+    if (matrix.isIdentity())
+      return true;
+    auto layer = d.layers.isEmpty() ? d.baseLayer() : d.layers.at(d.selected);
+    auto region = c->marquee.isEmpty() ? QPainterPath() : c->selectedPixels();
+    if (!c->marquee.isEmpty() && region.isEmpty())
+      return false;
+    if (!layer.transformContent(d.transform(), matrix, region)) {
+      error("Transformed selection exceeds the image size limit.");
+      return false;
+    }
     saveState();
-    auto r = c->selection;
-    d.crop =
-        d.transform().inverted().mapRect(QRectF(r)).toAlignedRect().intersected(
-            d.crop);
-    d.size = r.size();
+    if (!c->marquee.isEmpty()) {
+      undo.last().before = {c->marquee, c->marqueeAngle};
+      undo.last().after = destination;
+    }
+    d.ensureLayers();
+    d.layers[d.selected] = layer;
+    refreshLayers();
+    changed();
+    return true;
+  }
+  void applyTransform() {
+    if (c->selection.isEmpty())
+      return;
+    const bool partial = !c->marquee.isEmpty();
+    const Canvas::Placement destination{c->selection, c->angle};
+    if (!commitPlacement(c->movement(), destination))
+      return;
+    if (partial)
+      restoreMarquee(destination);
+    else
+      left->actions().first()->trigger();
+  }
+  void crop() {
+    if (!c->selection.isValid() || c->tool == Canvas::Marquee)
+      return;
+    const auto r = c->selection;
+    if (!c->angle && r == QRect({}, d.size)) {
+      left->actions().first()->trigger();
+      return;
+    }
+    saveState();
+    if (c->angle || !d.cropTransform.isIdentity()) {
+      // Compose with the previous crop so each render samples the original once.
+      auto placement = d.transform() * c->cropRotation() *
+                       QTransform::fromTranslate(-r.x(), -r.y());
+      d.size = r.size();
+      d.cropTransform = {};
+      d.cropTransform = placement * d.transform().inverted();
+    } else {
+      d.crop = d.transform().inverted().mapRect(QRectF(r)).toAlignedRect()
+                   .intersected(d.crop);
+      d.size = r.size();
+    }
     geometry();
     populate();
     changed();
@@ -2189,10 +3269,19 @@ struct Studio : QMainWindow {
     w->setAttribute(Qt::WA_DeleteOnClose);
     return w;
   }
+  bool fromClipboard = false;
   QString documentName() const {
-    return d.src.isNull()
-               ? "Untitled"
-               : QFileInfo(project.isEmpty() ? path : project).fileName();
+    if (d.src.isNull())
+      return "Untitled";
+    if (project.isEmpty() && path.isEmpty())
+      return fromClipboard ? "Clipboard" : "Untitled";
+    return QFileInfo(project.isEmpty() ? path : project).fileName();
+  }
+  QString suggestedBase() const {
+    if (path.isEmpty() && project.isEmpty())
+      return QDir::home().filePath(documentName());
+    QFileInfo info(path.isEmpty() ? project : path);
+    return info.absolutePath() + "/" + info.completeBaseName();
   }
   void focusWindow() {
     if (isMinimized())
@@ -2206,12 +3295,19 @@ struct Studio : QMainWindow {
         return w;
     return nullptr;
   }
+  void newDocument() {
+    QSettings settings;
+    NewDocumentDialog dialog(this, settings);
+    if (dialog.exec() == QDialog::Accepted)
+      openDocument({}, {}, dialog.dimensions());
+  }
   void openDocuments(QStringList files = {}) {
-    if (files.isEmpty())
+    if (files.isEmpty()) {
       files = QFileDialog::getOpenFileNames(
           this, "Open images or projects", {},
           "Images & projects (*.png *.jpg *.jpeg *.bmp *.webp *.dstudio);;All "
           "files (*)");
+    }
     for (const auto &file : files) {
       if (file.isEmpty())
         continue;
@@ -2219,17 +3315,40 @@ struct Studio : QMainWindow {
         existing->focusWindow();
         continue;
       }
-      auto target = d.src.isNull() ? this : newWindow();
-      target->load(file);
-      if (target == this)
-        continue;
-      if (target->d.src.isNull()) {
-        target->deleteLater();
-        continue;
-      }
-      target->resize(size());
-      target->show();
+      openDocument(file);
     }
+  }
+  void openDocument(const QString &file, const QImage &image = {},
+                    QSize blankSize = {}) {
+    auto target = d.src.isNull() ? this : newWindow();
+    if (!blankSize.isEmpty()) {
+      Doc blank;
+      blank.src = QImage(blankSize, QImage::Format_RGB32);
+      blank.src.fill(Qt::white);
+      blank.crop = blank.src.rect();
+      blank.size = blankSize;
+      blank.p = defaults();
+      Layer first;
+      first.name = "Layer 1";
+      blank.layers.append(first);
+      target->installDocument(blank, {}, false);
+      if (!target->d.src.isNull()) {
+        target->c->brushGray = 0;
+        target->toolActions.value(Canvas::Paintbrush)->trigger();
+      }
+    } else if (!image.isNull()) {
+      target->loadImage(image, {});
+    } else {
+      target->load(file);
+    }
+    if (target == this)
+      return;
+    if (target->d.src.isNull()) {
+      target->deleteLater();
+      return;
+    }
+    target->resize(size());
+    target->show();
   }
   void closeEvent(QCloseEvent *e) override {
     if (!dirty) {
@@ -2304,21 +3423,36 @@ struct Studio : QMainWindow {
     if (dialog.exec() && list->currentItem())
       openDocuments({list->currentItem()->data(Qt::UserRole).toString()});
   }
+  static constexpr quint32 layersV1 = 0x4c595231, layersV2 = 0x4c595232;
+  QImage currentResult() const {
+    return busy || timer.isActive() || running != serial || c->f.result.isNull()
+               ? ::render(d).result : c->f.result;
+  }
   bool writeProject(QString name) {
     QSaveFile file(name);
     if (!file.open(QIODevice::WriteOnly))
       return false;
-    auto result =
-        busy || timer.isActive() || running != serial || c->f.result.isNull()
-            ? ::render(d).result
-            : c->f.result;
-    if (!Preview::write(file, result))
+    if (!Preview::write(file, currentResult()))
       return false;
     QDataStream s(&file);
     s.setVersion(QDataStream::Qt_6_0);
     s << d.src << d.crop << d.size << d.turn << d.flipX << d.flipY << d.p
-      << d.mask[0] << d.mask[1] << d.enabled[0] << d.enabled[1] << d.signature
-      << d.tools[0] << d.tools[1];
+      << QImage() << QImage() << true << true << QString()
+      << QImage() << QImage(); // Reserved slots in the DST2 header.
+    if (!d.cropTransform.isIdentity() || !d.layers.isEmpty())
+      s << d.cropTransform;
+    if (!d.layers.isEmpty()) {
+      s << layersV2 << qint32(d.selected) << qint32(d.layers.size());
+      for (auto &layer : d.layers) {
+        bool original = layer.image.cacheKey() == d.src.cacheKey();
+        s << layer.name << layer.visible << layer.opacity << layer.position
+          << layer.paintPosition << original;
+        if (!original)
+          s << layer.image;
+        s << layer.paint << quint8(layer.tone.target)
+          << layer.tone.threshold << layer.tone.hard;
+      }
+    }
     return s.status() == QDataStream::Ok && file.commit();
   }
   void save(bool as = false) {
@@ -2328,8 +3462,7 @@ struct Studio : QMainWindow {
     if (file.isEmpty())
       file = QFileDialog::getSaveFileName(
           this, "Save editable project",
-          QFileInfo(path).absolutePath() + "/" +
-              QFileInfo(path).completeBaseName() + ".dstudio",
+          suggestedBase() + ".dstudio",
           "DitherStudio (*.dstudio)");
     if (file.isEmpty())
       return;
@@ -2365,61 +3498,159 @@ struct Studio : QMainWindow {
         error("Unsupported project format or invalid project preview.");
         return;
       }
+      QImage legacyPaint, legacyFinal;
+      bool paintVisible = true, finalVisible = true;
+      QString unused;
       s >> a.src >> a.crop >> a.size >> a.turn >> a.flipX >> a.flipY >> a.p >>
-          a.mask[0] >> a.mask[1] >> a.enabled[0] >> a.enabled[1] >> a.signature;
+          legacyPaint >> legacyFinal >> paintVisible >> finalVisible >> unused;
       {
-        s >> a.tools[0] >> a.tools[1];
-        for (auto &ids : a.tools)
-          if (!ids.isNull())
-            ids = ids.convertToFormat(QImage::Format_Grayscale8);
+        QImage reserved;
+        s >> reserved >> reserved;
+        reserved = {};
+        if (!s.atEnd())
+          s >> a.cropTransform;
+        if (!s.atEnd()) {
+          quint32 marker;
+          qint32 count;
+          s >> marker >> a.selected >> count;
+          if (s.status() != QDataStream::Ok || (marker != layersV1 && marker != layersV2) ||
+              a.selected < 0 || a.selected >= count) {
+            error("Invalid layer data.");
+            return;
+          }
+          for (int i = 0; i < count; ++i) {
+            Layer layer;
+            bool original = false;
+            s >> layer.name >> layer.visible >> layer.opacity >> layer.position
+              >> layer.paintPosition >> original;
+            if (original)
+              layer.image = a.src;
+            else
+              s >> layer.image;
+            s >> layer.paint;
+            if (marker == layersV1) {
+              QImage discarded;
+              s >> discarded;
+            } else {
+              quint8 target = 0;
+              s >> target >> layer.tone.threshold >> layer.tone.hard;
+              if (target > ToneAlpha::Black) {
+                error("Invalid layer effect.");
+                return;
+              }
+              layer.tone.target = ToneAlpha::Target(target);
+            }
+            if (s.status() != QDataStream::Ok || layer.opacity < 0 ||
+                layer.opacity > 100 || !layer.position.isAffine() ||
+                !layer.position.isInvertible() || !layer.paintPosition.isAffine() ||
+                !layer.paintPosition.isInvertible()) {
+              error("Invalid layer data.");
+              return;
+            }
+            if (!original && !layer.image.isNull())
+              layer.image = layer.image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            if (!layer.paint.isNull())
+              layer.paint = layer.paint.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            a.layers.append(layer);
+          }
+        }
       }
 
+      upgradeSettings(a.p);
       if (s.status() != QDataStream::Ok || a.p.keys() != defaults().keys() ||
+          !a.cropTransform.isAffine() || !a.cropTransform.isInvertible() ||
           !a.src.rect().contains(a.crop) || a.size.isEmpty() ||
           unsigned(a.p["Method"].toInt()) >= methods.size()) {
         error("Invalid project.");
         return;
       }
-      for (auto &m : a.mask)
-        if (!m.isNull())
-          m = m.convertToFormat(QImage::Format_ARGB32_Premultiplied);
-    } else {
-      QImageReader reader(file);
-      reader.setAutoTransform(true);
-      QImage im = reader.read();
-      if (im.isNull() && file.endsWith(".webp", Qt::CaseInsensitive)) {
-        QFile in(file);
-        if (!in.open(QIODevice::ReadOnly)) {
-          error(in.errorString());
+      // Preserve older projects' separate edits as ordinary layers.
+      a.ensureLayers();
+      auto importPaint = [&](QImage pixels, QString name, bool visible) {
+        if (pixels.isNull())
           return;
-        }
-        auto bytes = in.readAll();
-        int w, h;
-        auto data = WebPDecodeRGBA((uchar *)bytes.data(), bytes.size(), &w, &h);
-        if (data) {
-          im = QImage(data, w, h, QImage::Format_RGBA8888).copy();
-          WebPFree(data);
+        Layer layer;
+        layer.name = name;
+        layer.visible = visible;
+        layer.paint = pixels.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        layer.paintPosition = QTransform::fromScale(double(a.src.width()) / pixels.width(),
+                                                    double(a.src.height()) / pixels.height());
+        a.layers.append(layer);
+      };
+      if (!paintVisible) {
+        for (int i = a.layers.size() - 1; i >= 0; --i) {
+          auto &layer = a.layers[i];
+          if (layer.paint.isNull())
+            continue;
+          Layer hidden;
+          hidden.visible = false;
+          hidden.name = layer.name + " paint";
+          hidden.opacity = layer.opacity;
+          hidden.paintPosition = layer.paintPosition;
+          hidden.paint.swap(layer.paint);
+          a.layers.insert(i + 1, hidden);
+          if (a.selected > i)
+            ++a.selected;
         }
       }
-      if (im.isNull()) {
-        error(reader.errorString());
+      importPaint(legacyPaint, "Paint", paintVisible);
+      importPaint(legacyFinal, "Final edits", finalVisible);
+    } else {
+      auto im = readImage(file);
+      if (im.isNull())
         return;
-      }
-      if (im.colorSpace().isValid())
-        im.convertToColorSpace(QColorSpace::SRgb);
-      a.src = QImage(im.size(), QImage::Format_RGB32);
-      a.src.fill(Qt::white);
-      QPainter(&a.src).drawImage(0, 0, im);
-      a.crop = a.src.rect();
-      a.size = a.src.size();
-      a.p = defaults();
+      loadImage(im, file);
+      return;
     }
+    installDocument(a, file, true);
+  }
+  QImage readImage(const QString &file) {
+    QImageReader reader(file);
+    reader.setAutoTransform(true);
+    QImage im = reader.read();
+    if (im.isNull() && file.endsWith(".webp", Qt::CaseInsensitive)) {
+      QFile in(file);
+      if (!in.open(QIODevice::ReadOnly)) {
+        error(in.errorString());
+        return {};
+      }
+      auto bytes = in.readAll();
+      int w, h;
+      auto data = WebPDecodeRGBA((uchar *)bytes.data(), bytes.size(), &w, &h);
+      if (data) {
+        im = QImage(data, w, h, QImage::Format_RGBA8888).copy();
+        WebPFree(data);
+      }
+    }
+    if (im.isNull()) {
+      error(reader.errorString());
+      return {};
+    }
+    return im;
+  }
+  void loadImage(QImage im, const QString &file) {
+    Doc a;
+    if (im.colorSpace().isValid())
+      im.convertToColorSpace(QColorSpace::SRgb);
+    a.src = QImage(im.size(), QImage::Format_RGB32);
+    a.src.fill(Qt::white);
+    QPainter(&a.src).drawImage(0, 0, im);
+    a.crop = a.src.rect();
+    a.size = a.src.size();
+    a.p = defaults();
+    a.ensureLayers();
+    installDocument(a, file, false, file.isEmpty());
+  }
+  void installDocument(const Doc &a, const QString &file, bool native,
+                       bool clipboard = false) {
     if (a.src.isNull() || 1LL * a.size.width() * a.size.height() > 64000000 ||
         max(a.size.width(), a.size.height()) > 32000) {
       error("Image exceeds the output size limit.");
       return;
     }
     path = file;
+    clipboardOrigin = QUuid::createUuid();
+    fromClipboard = clipboard;
     if (native)
       rememberProject(file);
     project = native ? file : QString();
@@ -2429,11 +3660,11 @@ struct Studio : QMainWindow {
     dirty = false;
     c->f = {};
     setWindowModified(false);
-    setWindowTitle(QFileInfo(file).fileName() + "[*] — DitherStudio");
+    setWindowTitle(documentName() + "[*] — DitherStudio");
     panel->setEnabled(true);
     geometry();
     populate();
-    changed(false);
+    changed(fromClipboard);
   }
   bool output(QString file, int format) {
     QSaveFile out(file);
@@ -2475,8 +3706,7 @@ struct Studio : QMainWindow {
     QString chosen = filters.first();
     auto file = QFileDialog::getSaveFileName(
         this, "Export image",
-        QFileInfo(path).absolutePath() + "/" +
-            QFileInfo(path).completeBaseName() + "-dither",
+        suggestedBase() + "-dither",
         filters.join(";;"), &chosen);
     if (file.isEmpty())
       return;
@@ -2509,39 +3739,28 @@ struct Studio : QMainWindow {
     else {
       saveState();
       d.p = s.value(name).toMap();
-      upgradePixelation(d.p);
+      upgradeSettings(d.p);
       populate();
       changed();
     }
   }
-  QAction *panelsAction = nullptr, *editsAction = nullptr;
-  QList<QAction *> optionalTools;
+  QAction *panelsAction = nullptr;
   void resizeEvent(QResizeEvent *ev) override {
     QMainWindow::resizeEvent(ev);
-    if (optionGroups && (ev->oldSize().width() < 870) != (width() < 870))
+    if (optionGroups && rows.contains("Feather"))
       showRange();
-    if ((ev->oldSize().width() < 830) != (width() < 830))
-      updateBrushColor();
-    if (optionalTools.isEmpty())
-      return;
-    // Remove whole toolbar controls in priority order. Menu actions stay live.
-    int available = width() - 34, needed = 0;
-    for (auto a : top->actions()) {
-      auto w = top->widgetForAction(a);
-      if (w)
-        needed += w->sizeHint().width() + 4;
-    }
-    for (auto a : optionalTools) {
-      bool hide = needed > available;
-      a->setVisible(!hide);
-      if (hide)
-        needed -= top->widgetForAction(a)->sizeHint().width() + 4;
-    }
   }
   bool eventFilter(QObject *obj, QEvent *e) override {
+    if (e->type() == QEvent::Wheel &&
+        (qobject_cast<QSlider *>(obj) || qobject_cast<QAbstractSpinBox *>(obj) ||
+         qobject_cast<QComboBox *>(obj))) {
+      e->ignore(); // Let the surrounding scroll area handle the wheel.
+      return true;
+    }
     if (obj == this && e->type() == QEvent::WindowDeactivate &&
         (c->peek || c->sampling)) {
       c->peek = c->sampling = false;
+      c->updateToolCursor();
       c->update();
     }
     if (e->type() != QEvent::KeyPress && e->type() != QEvent::KeyRelease)
@@ -2551,18 +3770,15 @@ struct Studio : QMainWindow {
         QApplication::activeModalWidget() || QApplication::activePopupWidget())
       return false;
     auto k = static_cast<QKeyEvent *>(e);
-    if (k->key() == Qt::Key_Alt && (c->tool == 2 || c->tool == 5) &&
+    if (k->key() == Qt::Key_Alt && (c->paintsColor() || c->tool == 5) &&
         !k->isAutoRepeat()) {
       c->sampling = e->type() == QEvent::KeyPress;
       c->sampleOffset = {};
       if (!c->drag && c->underMouse())
-        c->setCursor(!c->sampling && c->onDivider(c->mouse) ? Qt::SplitHCursor
-                     : !c->sampling && c->tool == 5 && c->anchored
-                         ? Qt::BlankCursor
-                         : Qt::CrossCursor);
+        c->updateToolCursor();
       c->update();
     }
-    if (e->type() == QEvent::KeyPress && c->tool == 2 && c->sampling &&
+    if (e->type() == QEvent::KeyPress && c->paintsColor() && c->sampling &&
         !c->drag && !c->picking && k->modifiers() == Qt::AltModifier &&
         (c->underMouse() || widget == c) && c->nudgeSample(k->key()))
       return true;
@@ -2623,14 +3839,14 @@ struct Studio : QMainWindow {
     }
     if (k->modifiers() != Qt::NoModifier)
       return false;
+    if (k->key() == Qt::Key_X || k->key() == Qt::Key_D) {
+      if (!k->isAutoRepeat())
+        changeColors(k->key() == Qt::Key_D);
+      return true;
+    }
     if (k->key() == Qt::Key_P) {
       if (!k->isAutoRepeat())
         browse();
-      return true;
-    }
-    if (k->key() == Qt::Key_M) {
-      if (!k->isAutoRepeat())
-        editsAction->trigger();
       return true;
     }
     if (k->key() == Qt::Key_F) {
@@ -2648,7 +3864,7 @@ struct Studio : QMainWindow {
     }
     if (c->tool != Canvas::Bucket &&
         (k->key() == Qt::Key_BracketLeft || k->key() == Qt::Key_BracketRight)) {
-      auto brush = rows["Brush"]->findChild<QSpinBox *>();
+      auto brush = rows["TipSize"]->findChild<QSpinBox *>();
       brush->stepBy(k->key() == Qt::Key_BracketLeft ? -1 : 1);
       c->update();
       return true;
@@ -2686,12 +3902,7 @@ struct Studio : QMainWindow {
       previous = active;
       cache = worker.result();
       if (serial != running) {
-        if (rows["Tones"]->findChild<QSlider *>()->isSliderDown() &&
-            active.src.cacheKey() == d.src.cacheKey() &&
-            active.size == d.size) {
-          c->f = cache;
-          c->update();
-        } else if (c->drag && c->tool >= 2 &&
+        if (c->drag && c->painting() &&
                    active.src.cacheKey() == d.src.cacheKey() &&
                    active.key() == d.key()) {
           c->f = cache;
@@ -2701,13 +3912,20 @@ struct Studio : QMainWindow {
         return;
       }
       c->f = cache;
-      if (legend->isVisible())
-        legend->refresh(c->f);
+      refreshThumbnails();
       hist->update();
       c->update();
       refresh();
     });
     c->brushPicked = [this] { updateBrushColor(); };
+    c->commitMove = [this](QPoint offset) {
+      Canvas::Placement destination{c->marquee.translated(offset), c->marqueeAngle};
+      if (!commitPlacement(QTransform::fromTranslate(offset.x(), offset.y()), destination))
+        return false;
+      if (!c->marquee.isEmpty())
+        restoreMarquee(destination);
+      return true;
+    };
     c->snapshot = [this] { saveState(); };
     c->change = [this] { changed(); };
     c->status = [this] { refresh(); };
@@ -2723,8 +3941,33 @@ struct Studio : QMainWindow {
                        "QToolButton {padding:4px 6px;font-size:13px;}");
     top->setFont(QApplication::font());
     left->setFixedWidth(42);
+    left->setStyleSheet("QToolButton {padding:4px 5px;}");
     auto file = menuBar()->addMenu("&File");
     auto edit = menuBar()->addMenu("&Edit");
+    auto imageMenu = menuBar()->addMenu("&Image");
+    orientationMenu(imageMenu, false);
+    connect(imageMenu, &QMenu::aboutToShow, this, [this, imageMenu] {
+      for (auto action : imageMenu->actions())
+        action->setEnabled(!d.src.isNull());
+    });
+    menuBar()->addMenu(layerMenu);
+    auto filters = menuBar()->addMenu("&Filter");
+    filters->addAction("Invert", QKeySequence("Ctrl+I"), this,
+                       [this] { applyFilter(Filter::Invert); });
+    filters->addAction("Blur", this, [this] { applyFilter(Filter::Blur); });
+    filters->addAction("Gaussian Blur…", this, [this] { applyFilter(Filter::GaussianBlur); });
+    filters->addAction("Sharpen", this, [this] { applyFilter(Filter::Sharpen); });
+    connect(filters, &QMenu::aboutToShow, this, [this, filters] {
+      bool available = !d.src.isNull() && c->tool != Canvas::Transform &&
+                       (d.layers.isEmpty() || d.layers.at(d.selected).visible);
+      for (auto action : filters->actions())
+        action->setEnabled(available);
+    });
+    // Menu state must not leave the Invert shortcut disabled after a tool change.
+    connect(filters, &QMenu::aboutToHide, this, [filters] {
+      for (auto action : filters->actions())
+        action->setEnabled(true);
+    });
     auto viewMenu = menuBar()->addMenu("&View");
     auto toolsMenu = menuBar()->addMenu("&Tools");
     auto command = [this](QMenu *menu, QString name, QKeySequence key,
@@ -2734,15 +3977,7 @@ struct Studio : QMainWindow {
       connect(a, &QAction::triggered, this, fn);
       return a;
     };
-    auto toolbar = [this](QAction *a, QString label) {
-      auto button = new QToolButton;
-      button->setDefaultAction(a);
-      button->setText(label);
-      button->setFont(QApplication::font());
-      button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-      return top->addWidget(button);
-    };
-    command(file, "New Window", QKeySequence::New, [] { newWindow()->show(); });
+    command(file, "New…", QKeySequence::New, [this] { newDocument(); });
     command(file, "Open…", QKeySequence::Open, [this] { openDocuments(); });
     command(file, "Recent Projects…", QKeySequence(), [this] {
       recentProjects(QSettings().value("recentProjects").toStringList());
@@ -2752,23 +3987,38 @@ struct Studio : QMainWindow {
     command(file, "Save project as…", QKeySequence::SaveAs,
             [this] { save(true); });
     command(edit, "Undo", QKeySequence::Undo, [this] { history(false); });
-    command(edit, "Redo", QKeySequence::Redo, [this] { history(true); });
+    auto redoKeys = QKeySequence::keyBindings(QKeySequence::Redo);
+    const QKeySequence shiftRedo("Ctrl+Shift+Z");
+    if (!redoKeys.contains(shiftRedo))
+      redoKeys.append(shiftRedo);
+    command(edit, "Redo", {}, [this] { history(true); })->setShortcuts(redoKeys);
+    edit->addSeparator();
+    command(edit, "Cut", QKeySequence::Cut, [this] { copyLayerSelection(true); });
+    command(edit, "Copy", QKeySequence::Copy, [this] { copyLayerSelection(false); });
+    command(edit, "Copy Merged", QKeySequence("Ctrl+Shift+C"), [this] {
+      if (!d.src.isNull())
+        QApplication::clipboard()->setImage(currentResult());
+    });
+    command(edit, "Paste as New Layer", QKeySequence::Paste,
+            [this] { pasteImage(false); });
+    command(edit, "Paste as New Document", QKeySequence("Ctrl+Shift+V"),
+            [this] { pasteImage(true); });
     auto modeGroup = new QActionGroup(this);
-    auto modes = new QWidget;
     auto segments = new QHBoxLayout(modes);
     segments->setContentsMargins(4, 0, 4, 0);
     segments->setSpacing(1);
     modes->setStyleSheet(R"(
-      QPushButton { background:#383838; color:#ddd; border:0; border-radius:0; padding:4px 7px; }
+      QPushButton { background:#383838; color:#ddd; border:0; border-radius:0; padding:4px 6px; }
       QPushButton[first="true"] { border-top-left-radius:5px; border-bottom-left-radius:5px; }
       QPushButton[last="true"] { border-top-right-radius:5px; border-bottom-right-radius:5px; }
       QPushButton:hover { background:#484848; }
       QPushButton:checked { background:#345978; color:white; }
-      QPushButton:focus { border:1px solid #69a9e8; padding:3px 6px; }
+      QPushButton:focus { border:1px solid #69a9e8; padding:3px 5px; }
     )");
     const QStringList labels{"Original", "Adjusted", "Dithered", "Split view"};
     for (int i = 0; i < labels.size(); ++i) {
       auto button = new QPushButton(labels[i]);
+      button->setFixedHeight(controlHeight);
       button->setCheckable(true);
       button->setProperty("first", i == 0);
       button->setProperty("last", i == labels.size() - 1);
@@ -2784,7 +4034,19 @@ struct Studio : QMainWindow {
       connect(button, &QPushButton::toggled, modeAction, &QAction::setChecked);
     }
     modes->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    top->addWidget(modes);
+    auto strip = new QWidget;
+    strip->setMinimumWidth(1);
+    strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    strip->setFixedHeight(controlHeight);
+    auto commandRow = new QHBoxLayout(strip);
+    commandRow->setContentsMargins(0, 0, 0, 0);
+    commandRow->setSpacing(4);
+    commandRow->addWidget(modes, 0, Qt::AlignLeft | Qt::AlignVCenter);
+    commandRow->addWidget(options, 1);
+    top->addWidget(strip);
+    top->ensurePolished();
+    auto margins = top->layout()->contentsMargins();
+    top->setFixedHeight(controlHeight + margins.top() + margins.bottom());
     connect(views, &QButtonGroup::idClicked, this, [this](int i) {
       c->view = i;
       c->update();
@@ -2796,82 +4058,35 @@ struct Studio : QMainWindow {
       panel->setVisible(show);
       left->setVisible(show);
       top->setVisible(show);
-      options->setVisible(show && c->tool >= 2);
+      options->setVisible(show && c->painting());
       statusBar()->setVisible(show);
 
       panelsAction->setText(show ? "Hide controls (F)" : "Show controls (F)");
     });
-    editsAction = viewMenu->addAction("Show edits (M)");
-    editsAction->setCheckable(true);
-    legendAction = viewMenu->addAction("Show legend");
-    legendAction->setCheckable(true);
-    connect(legendAction, &QAction::toggled, this, [this](bool show) {
-      legend->refresh(c->f);
-      legend->setVisible(show);
-      if (show)
-        legend->raise();
-    });
-    connect(legend->closeButton, &QToolButton::clicked, this,
-            [this] { legendAction->setChecked(false); });
-    auto toggle = new EditSwitch("Show edits");
-    toggle->setObjectName("editSwitch");
-    toggle->setToolTip("Highlight manual edits (M)");
-    connect(toggle, &QCheckBox::toggled, editsAction, &QAction::setChecked);
-    connect(editsAction, &QAction::toggled, toggle, &QCheckBox::setChecked);
-    connect(editsAction, &QAction::toggled, this, [this](bool checked) {
-      c->marks = checked;
-      c->update();
-    });
-    auto editsButton = top->addWidget(toggle);
-    auto spot = new EditSwitch("Near B/W");
-    spot->setObjectName("toneWarning");
-    spot->setToolTip(
-        "Highlight near-black and near-white pixels in orange. Preview only.");
-    auto warning = viewMenu->addAction("Show near-black and near-white");
-    warning->setCheckable(true);
-    connect(spot, &QCheckBox::toggled, warning, &QAction::setChecked);
-    connect(warning, &QAction::toggled, spot, &QCheckBox::setChecked);
-    connect(warning, &QAction::toggled, this, [this](bool on) {
-      c->spots = on;
-      c->update();
-    });
-    auto spotButton = top->addWidget(spot);
     viewMenu->addSeparator();
     command(viewMenu, "Fit", QKeySequence("Ctrl+0"), [this] {
       c->fit = true;
       c->scaleFit();
     });
-    auto actualButton = toolbar(
-        command(viewMenu, "100%", QKeySequence("Ctrl+1"),
-                [this] {
-                  c->setZoom(1 / c->devicePixelRatioF(), c->rect().center());
-                }),
-        "Zoom");
-    top->widgetForAction(actualButton)->setToolTip("Zoom to 100%");
+    command(viewMenu, "100%", QKeySequence("Ctrl+1"), [this] {
+      c->setZoom(1 / c->devicePixelRatioF(), c->rect().center());
+    });
     command(viewMenu, "Compare patterns… (P)", {}, [this] { browse(); });
     command(viewMenu, "Zoom in", QKeySequence::ZoomIn,
             [this] { c->setZoom(c->zoom * 2, c->rect().center()); });
     command(viewMenu, "Zoom out", QKeySequence::ZoomOut,
             [this] { c->setZoom(c->zoom * .5, c->rect().center()); });
-    auto spacer = new QWidget;
-    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    top->addWidget(spacer);
+    edit->addSeparator();
     auto menu = edit->addMenu("Presets");
     menu->addAction("Save preset…", this, [this] { preset(true); });
     menu->addAction("Apply preset…", this, [this] { preset(false); });
 
-    auto b = new QToolButton;
-    b->setText("Presets");
-    b->setMenu(menu);
-    b->setPopupMode(QToolButton::InstantPopup);
-    b->setFont(QApplication::font());
-    b->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    auto presetsButton = top->addWidget(b);
     auto reset = command(edit, "Reset All", {}, [this] {
       if (d.src.isNull())
         return;
       saveState();
       d.p = defaults();
+      d.cropTransform = {};
       d.crop = d.src.rect();
       d.size = d.src.size();
       d.turn = 0;
@@ -2883,96 +4098,129 @@ struct Studio : QMainWindow {
     });
     reset->setObjectName("resetAll");
     reset->setToolTip("Reset image dimensions, orientation, adjustments, "
-                      "dithering and colors. Keep manual corrections.");
-    auto resetButton = toolbar(reset, "Reset All");
-    toolbar(command(file, "Export…", QKeySequence("Ctrl+E"),
-                    [this] { exportImage(); }),
-            "Export…");
-    optionalTools = {actualButton, resetButton, presetsButton, spotButton,
-                     editsButton};
+                      "dithering and colors. Keep layers intact.");
+    command(file, "Export…", QKeySequence("Ctrl+E"), [this] { exportImage(); });
     file->addSeparator();
     command(file, "Quit", QKeySequence::Quit, [] {
       QApplication::closeAllWindows();
     })->setMenuRole(QAction::QuitRole);
     edit->addSeparator();
-    command(edit, "Apply crop", QKeySequence("Return"), [this] {
-      if (c->selection.isValid())
+    command(edit, "Apply crop or transform", {}, [this] {
+      if (c->tool == Canvas::Transform)
+        applyTransform();
+      else if (c->tool == 1)
         crop();
-    });
+    })
+        ->setShortcuts({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
     command(edit, "Cancel selection", QKeySequence("Esc"), [this] {
-      c->clearCrop();
+      if (c->tool == Canvas::Move) {
+        if (c->drag)
+          c->cancelMove();
+        else
+          c->clearMarquee();
+        c->update();
+        return;
+      }
+      if (c->tool == Canvas::Transform && !c->marquee.isEmpty()) {
+        marqueeAction->trigger();
+        return;
+      }
+      if (c->tool == Canvas::Marquee)
+        c->clearMarquee();
+      if (c->tool == 1 || c->tool >= Canvas::Marquee) {
+        left->actions().first()->trigger();
+        return;
+      }
+      c->clearMarquee();
       c->picking = 0;
-      c->unsetCursor();
+      c->updateToolCursor();
       c->update();
     });
     auto tools = new QActionGroup(this);
-    int i = 0;
-    QStringList names = {
-        "Pan",
-        "Crop · drag and press Return",
-        "Brush · hold Option or Alt to magnify, then click to sample",
-        {},
-        {}, // Keep tool numbers stable for edits in saved projects.
-        "Clone · click a source, then copy its detail",
-        "Smooth · reduce texture before dithering",
-        "Restore corrections",
-        "Match Tone · paint similar grays with the first sampled tone",
-        "Paint Bucket · flatten connected grays to the clicked tone"};
-    while (i < names.size()) {
-      if (names[i].isEmpty()) {
-        ++i;
-        continue;
+    const QList<QPair<int, QString>> orderedTools = {
+        {0, "Pan"}, {Canvas::Move, "Move"}, {Canvas::Marquee, "Rectangular Marquee"},
+        {1, "Crop"}, {Canvas::Transform, "Transform"}, {Canvas::Pencil, "Pencil"},
+        {Canvas::Paintbrush, "Paintbrush"},
+        {5, "Clone · click a source, then copy its detail"},
+        {6, "Smooth · reduce texture before dithering"},
+        {Canvas::Eraser, "Eraser"},
+        {Canvas::MatchTone, "Match Tone · paint similar grays with the first sampled tone"},
+        {Canvas::Bucket, "Paint Bucket"}};
+    for (const auto &[i, title] : orderedTools) {
+      auto a = left->addAction(toolIcon(i), title);
+      toolActions[i] = a;
+      if (i == Canvas::Move)
+        a->setShortcut(QKeySequence("V"));
+      if (i == Canvas::Eraser)
+        a->setShortcut(QKeySequence("E"));
+      if (i == Canvas::Marquee)
+        marqueeAction = a;
+      if (i == Canvas::Transform) {
+        transformAction = a;
+        a->setShortcut(QKeySequence("Ctrl+T"));
       }
-      auto a = left->addAction(toolIcon(i), names[i]);
-      a->setToolTip(names[i]);
+      a->setToolTip(title);
       a->setCheckable(true);
       tools->addAction(a);
       toolsMenu->addAction(a);
       if (!i)
         a->setChecked(true);
       connect(a, &QAction::triggered, this,
-              [this, i, name = names[i].section(" ·", 0, 0)] {
-                selectTool(i, name);
+              [this, i] {
+                selectTool(i);
                 statusBar()->clearMessage();
-                if (i == Canvas::Bucket)
-                  statusBar()->showMessage(
-                      "Click to flatten connected tones to the clicked gray.",
-                      6000);
                 if (i == Canvas::MatchTone)
                   statusBar()->showMessage(
                       "Start on the gray you want to keep. Drag over nearby "
                       "tones to flatten them.",
                       6000);
-                if (i == 2 || i == 5)
+                if (c->paintsColor() || i == 5)
                   statusBar()->showMessage(
-                      i == 2 ? "Hold Option or Alt to magnify. Use arrows for "
+                      c->paintsColor() ? "Hold Option or Alt to magnify. Use arrows for "
                                "one-pixel steps. Click to sample."
                              : "Pick a source, then paint to copy its texture. "
                                "Alt-click to reset.",
                       6000);
                 c->anchored = false;
                 c->clearCrop();
-                c->setCursor(i ? Qt::CrossCursor : Qt::OpenHandCursor);
+                if (i == 1)
+                  c->beginCrop();
+                if (i == Canvas::Marquee) {
+                  c->selection = c->marquee;
+                  c->angle = c->marqueeAngle;
+                  c->picking = 0;
+                }
+                if (i == Canvas::Transform && !c->beginTransform()) {
+                  left->actions().first()->trigger();
+                  statusBar()->showMessage("No visible content to transform.", 3000);
+                  return;
+                }
+                if (i == Canvas::Move)
+                  c->picking = 0;
+                c->updateToolCursor();
                 c->update();
                 c->setFocus();
-                if (i >= 2) {
-                  auto box = stage->parentWidget();
-                  auto index = side->indexOf(box);
-                  static_cast<QToolButton *>(side->itemAt(index - 1)->widget())
-                      ->setChecked(true);
-                  QTimer::singleShot(
-                      0, this, [this] { panel->ensureWidgetVisible(stage); });
-                }
               });
-      i++;
     }
+    command(edit, "Deselect", QKeySequence("Ctrl+D"), [this] {
+      c->cancelMove();
+      if (c->tool == Canvas::Transform)
+        left->actions().first()->trigger();
+      c->clearMarquee();
+      c->update();
+    });
+    setupColors();
+    toolsMenu->addSeparator();
+    command(toolsMenu, "Swap foreground and background (X)", {},
+            [this] { changeColors(false); });
+    command(toolsMenu, "Default colors (D)", {}, [this] { changeColors(true); });
     toolsMenu->addSeparator();
     for (int step : {-1, 1})
       command(toolsMenu, step < 0 ? "Smaller brush ([)" : "Larger brush (])",
               {}, [this, step] {
                 if (c->tool == Canvas::Bucket)
                   return;
-                rows["Brush"]->findChild<QSpinBox *>()->stepBy(step);
+                rows["TipSize"]->findChild<QSpinBox *>()->stepBy(step);
                 c->update();
               });
     for (int step : {-1, 1}) {
@@ -3055,21 +4303,21 @@ struct Studio : QMainWindow {
       QMessageBox::information(
           this, "Keyboard shortcuts",
           "F   Show or hide controls\nM   Highlight manual edits\nP   Compare "
-          "patterns\nHold Space   "
+          "patterns\nX   Swap foreground and background\nD   Default colors\nHold Space   "
           "Preview adjusted grayscale\n[ / ]   Smaller / larger brush\nShift + "
-          "↑ / ↓   Larger adjustment steps\nHold Option / Alt with Brush   "
+          "↑ / ↓   Larger adjustment steps\nHold Option / Alt with Pencil or Paintbrush   "
           "Magnify, "
           "use arrows to fine-tune, click to sample\nTab / Shift + Tab   Next "
           "/ "
-          "previous control\nReturn   Apply crop\nEscape   Cancel "
+          "previous control\nCtrl/Cmd+T   Transform\nShift + resize   Keep proportions"
+          "\nCtrl/Cmd+D   Deselect\nReturn   Apply crop or transform\nEscape   Cancel "
           "selection\n\nFile, Edit and View list additional shortcuts.");
     });
     qApp->installEventFilter(this);
     statusBar()->addWidget(info, 1);
-    statusBar()->addPermanentWidget(notice);
   }
 };
-bool checkClonePreview() {
+bool checkTipPreview() {
   Canvas canvas;
   auto &doc = canvas.d;
   doc.p = defaults();
@@ -3081,66 +4329,108 @@ bool checkClonePreview() {
       int g = (x * 17 + y * 23) % 256;
       doc.src.setPixel(x, y, qRgb(g, g, g));
     }
+  doc.ensureLayers();
   canvas.tool = 5;
   canvas.anchored = true;
   canvas.snapshot = canvas.change = [] {};
   for (bool constrained : {false, true}) {
     canvas.contiguous = constrained;
     for (auto shape : {Canvas::Square, Canvas::Triangle, Canvas::Circle})
-      for (int stage : {0, 1})
-        for (int size : {1, 9, 16})
-          for (int opacity : {33, 100}) {
-            canvas.f = ::render(doc);
-            canvas.stage = stage;
-            canvas.shape = shape;
-            canvas.diameter = size;
-            canvas.opacity = opacity;
-            canvas.anchor = QPointF(2.9, 3.8);
-            canvas.mouse = canvas.origin() + QPointF(60.1, 22.2);
-            auto key = canvas.cloneKey();
-            auto stamp = Canvas::cloneStamp(canvas.sampleImage(), key.point,
-                                            key.offset, size, shape);
-            if (stamp.dest.isEmpty() ||
-                stamp.patch.pixelColor(key.point - stamp.dest.topLeft()) !=
-                    canvas.sampleImage().pixelColor(2, 3))
-              return false;
-            auto before = doc.mask[stage].cacheKey();
-            auto preview = stage && !constrained
-                               ? Canvas::ClonePreview{}
-                               : Canvas::predictClone(doc, canvas.f, key);
-            if (before != doc.mask[stage].cacheKey())
-              return false;
-            QMouseEvent press(QEvent::MouseButtonPress, canvas.mouse,
-                              canvas.mouse, Qt::LeftButton, Qt::LeftButton,
-                              Qt::NoModifier);
-            QApplication::sendEvent(&canvas, &press);
-            if (constrained &&
-                preview.clip !=
-                    Canvas::localClip(canvas.strokeArea, stamp.dest))
-              return false;
-            canvas.drag = false;
-            auto actual = ::render(doc);
-            if (!stage &&
-                (actual.adjusted.copy(stamp.dest) != preview.adjusted ||
-                 actual.result.copy(stamp.dest) != preview.result))
-              return false;
-            if (stage && actual.result.pixelColor(key.point) !=
-                             canvas.f.result.pixelColor(2, 3))
-              return false;
-          }
+      for (int size : {1, 9, 16})
+        for (int opacity : {33, 100}) {
+          canvas.f = ::render(doc);
+          canvas.shape = shape;
+          canvas.diameter = size;
+          canvas.opacity = opacity;
+          canvas.anchor = QPointF(2.9, 3.8);
+          canvas.mouse = canvas.origin() + QPointF(60.1, 22.2);
+          auto key = canvas.previewKey();
+          auto stamp = Canvas::cloneStamp(canvas.f.adjusted, key.point,
+                                          key.offset, size, shape);
+          if (stamp.dest.isEmpty() ||
+              stamp.patch.pixelColor(key.point - stamp.dest.topLeft()) !=
+                  canvas.f.adjusted.pixelColor(2, 3))
+            return false;
+          auto before = doc.layers.first().paint.cacheKey();
+          auto preview = Canvas::predictTip(doc, canvas.f, key);
+          if (before != doc.layers.first().paint.cacheKey())
+            return false;
+          QMouseEvent press(QEvent::MouseButtonPress, canvas.mouse,
+                            canvas.mouse, Qt::LeftButton, Qt::LeftButton,
+                            Qt::NoModifier);
+          QApplication::sendEvent(&canvas, &press);
+          if (constrained &&
+              preview.clip !=
+                  Canvas::localClip(canvas.strokeArea, stamp.dest))
+            return false;
+          canvas.drag = false;
+          auto actual = ::render(doc);
+          if (actual.adjusted.copy(stamp.dest) != preview.adjusted ||
+               actual.result.copy(stamp.dest) != preview.result)
+            return false;
+        }
   }
   canvas.contiguous = false;
-  canvas.stage = 1;
-  canvas.f.result.fill(1);
-  canvas.f.result.setColorTable({qRgb(0, 0, 0), qRgba(255, 255, 255, 0)});
-  QImage screen(doc.size, QImage::Format_RGB32);
-  screen.fill(Qt::black);
-  QPainter painter(&screen);
-  canvas.drawClonePreview(painter, 2);
-  painter.end();
-  if (screen.pixelColor(60, 22) == QColor(Qt::black) ||
-      screen.pixelColor(10, 10) != QColor(Qt::black))
-    return false;
+  canvas.strokeArea = {};
+  doc.layers.clear();
+  doc.src.fill(Qt::white);
+  canvas.tool = Canvas::Paintbrush;
+  canvas.brushGray = 42;
+  canvas.opacity = 65;
+  canvas.mouse = canvas.origin() + QPointF(30.2, 23.8);
+  canvas.marquee = QRect(25, 17, 10, 12);
+  canvas.marqueeAngle = 30;
+  doc.ensureLayers();
+  auto original = doc;
+  for (auto shape : {Canvas::Square, Canvas::Triangle, Canvas::Circle})
+    for (int feather : {0, 80})
+      for (int size : {1, 3, 16}) {
+        doc = original;
+        canvas.f = ::render(doc);
+        canvas.shape = shape;
+        canvas.feather = feather;
+        canvas.diameter = size;
+        auto key = canvas.previewKey();
+        auto bounds = Canvas::previewStamp(canvas.f.adjusted, key).dest;
+        auto predicted = Canvas::predictTip(doc, canvas.f, key);
+        if (bounds.isEmpty() || doc.layers.first().paint != original.layers.first().paint)
+          return false;
+        canvas.dab(canvas.pixel(canvas.mouse));
+        auto actual = ::render(doc);
+        if (predicted.adjusted != actual.adjusted.copy(bounds) ||
+            predicted.result != actual.result.copy(bounds))
+          return false;
+      }
+  canvas.tool = Canvas::Eraser;
+  canvas.diameter = 15;
+  canvas.opacity = 75;
+  canvas.shape = Canvas::Circle;
+  original.layers.first().image.fill(Qt::black);
+  Layer upper;
+  upper.image = QImage(32, 32, QImage::Format_ARGB32_Premultiplied);
+  upper.image.fill(Qt::gray);
+  upper.position.translate(16, 8);
+  original.layers.append(upper);
+  original.selected = 1;
+  for (bool all : {false, true})
+    for (int feather : {0, 70}) {
+      doc = original;
+      canvas.eraseAll = all;
+      canvas.feather = feather;
+      canvas.f = ::render(doc);
+      auto key = canvas.previewKey();
+      auto bounds = Canvas::previewStamp(canvas.f.adjusted, key).dest;
+      auto predicted = Canvas::predictTip(doc, canvas.f, key);
+      if (doc.layers.last().image != upper.image)
+        return false;
+      canvas.dab(canvas.pixel(canvas.mouse));
+      auto actual = ::render(doc);
+      if (predicted.adjusted != actual.adjusted.copy(bounds) ||
+          predicted.original != actual.original.copy(bounds) ||
+          predicted.result != actual.result.copy(bounds) ||
+          (actual.adjusted.constScanLine(23)[30] > 128) != all)
+        return false;
+    }
   return true;
 }
 bool checkBrushOpacity() {
@@ -3163,16 +4453,20 @@ bool checkBrushOpacity() {
                       Qt::NoModifier);
     QApplication::sendEvent(&canvas, &event);
   };
+  canvas.d.ensureLayers();
   for (int tool = 2; tool <= Canvas::MatchTone; ++tool) {
-    canvas.tool = tool <= 4 ? 2 : tool;
+    canvas.tool = tool == 4 ? Canvas::Pencil : tool;
     canvas.brushGray = tool == 3 ? 0 : tool == 4 ? 128 : 255;
-    canvas.d.mask[0] =
+    canvas.d.layers.first().paint =
         QImage(canvas.d.size, QImage::Format_ARGB32_Premultiplied);
-    canvas.d.mask[0].fill(tool == 7 ? qRgb(0, 0, 0) : 0);
-    const auto alpha = [&] { return qAlpha(canvas.d.mask[0].pixel(32, 32)); };
+    canvas.d.layers.first().paint.fill(tool == 7 ? qRgb(0, 0, 0) : 0);
+    if (tool == Canvas::Eraser)
+      canvas.feather = 0;
+    auto &paint = canvas.d.layers.first().paint;
+    const auto alpha = [&] { return qAlpha(paint.pixel(32, 32)); };
     for (int pass = 0; pass < 2; ++pass) {
       move(QEvent::MouseButtonPress, 32);
-      const auto center = canvas.d.mask[0].pixel(32, 32);
+      const auto center = paint.pixel(32, 32);
       const int expected = pass ? 130 : 76;
       if (abs(alpha() - (tool == 7 ? 255 - expected : expected)) > 2) {
         qWarning() << "Unexpected opacity" << tool << pass << alpha();
@@ -3180,66 +4474,143 @@ bool checkBrushOpacity() {
       }
       move(QEvent::MouseMove, 46);
       move(QEvent::MouseMove, 32);
-      auto once = canvas.d.mask[0];
+      auto once = paint;
       move(QEvent::MouseMove, 46);
       move(QEvent::MouseButtonRelease, 32);
-      if (canvas.d.mask[0].pixel(32, 32) != center ||
-          once != canvas.d.mask[0]) {
+      if (paint.pixel(32, 32) != center ||
+          once != paint) {
         qWarning() << "Stacked opacity in tool" << tool << "pass" << pass
                    << alpha();
         return false;
       }
     }
   }
+  canvas.tool = Canvas::Paintbrush;
+  canvas.brushGray = 143;
+  canvas.opacity = 100;
+  canvas.feather = 100;
+  canvas.diameter = 21;
+  for (auto shape : {Canvas::Circle, Canvas::Square, Canvas::Triangle}) {
+    canvas.shape = shape;
+    canvas.d.layers.first().paint.fill(0);
+    move(QEvent::MouseButtonPress, 32);
+    move(QEvent::MouseButtonRelease, 32);
+    auto &mask = canvas.d.layers.first().paint;
+    int middle = qAlpha(mask.pixel(32, 37));
+    if (qRed(mask.pixel(32, 32)) != 143 || middle < 125 || middle > 145 ||
+        qAlpha(mask.pixel(32, 42)) >= middle || qAlpha(mask.pixel(32, 43)))
+      return false;
+  }
+  canvas.tool = Canvas::MatchTone;
+  canvas.f.adjusted.scanLine(37)[32] = 130;
+  for (auto shape : {Canvas::Circle, Canvas::Square, Canvas::Triangle}) {
+    canvas.shape = shape;
+    for (int feather : {0, 100}) {
+      canvas.feather = feather;
+      auto &mask = canvas.d.layers.first().paint;
+      mask.fill(0);
+      move(QEvent::MouseButtonPress, 32);
+      move(QEvent::MouseButtonRelease, 32);
+      int edge = qAlpha(mask.pixel(32, 37));
+      if (qRed(mask.pixel(32, 32)) != 140 || qAlpha(mask.pixel(32, 33)) ||
+          (feather ? edge < 125 || edge > 145 : edge != 255))
+        return false;
+    }
+  }
+  canvas.shape = Canvas::Circle;
+  canvas.diameter = 9;
   // Same gray on both sides of a one-pixel grid line. Keep the starting
   // region fixed even after the pointer crosses into the other cell.
   canvas.f.adjusted.fill(120);
-  canvas.f.result = QImage(canvas.d.size, QImage::Format_Indexed8);
-  canvas.f.result.setColorTable({qRgb(0, 0, 0), qRgb(255, 255, 255)});
-  canvas.f.result.fill(1);
   for (int y = 0; y < 64; y++) {
     canvas.f.adjusted.scanLine(y)[34] = 0;
-    canvas.f.result.scanLine(y)[34] = 0;
   }
   canvas.f.adjusted.scanLine(32)[33] = 136;
   canvas.f.adjusted.scanLine(31)[33] = 137;
   canvas.contiguous = true;
   canvas.opacity = 100;
   canvas.tolerance = 16;
-  for (int stage : {0, 1})
-    for (int tool : {2, 5, 6, 7, Canvas::MatchTone, Canvas::Bucket}) {
-      if (stage && (tool == 6 || tool >= Canvas::MatchTone))
-        continue;
-      canvas.tool = tool;
-      canvas.stage = stage;
-      auto &mask = canvas.d.mask[stage];
-      mask = QImage(canvas.d.size, QImage::Format_ARGB32_Premultiplied);
-      mask.fill(tool == 7 ? qRgb(0, 0, 0) : 0);
-      canvas.d.tools[stage] = {};
-      move(QEvent::MouseButtonPress, 32);
-      move(QEvent::MouseMove, 44);
-      move(QEvent::MouseButtonRelease, 44);
-      auto changed = [&](int x, int y) {
-        return (qAlpha(mask.pixel(x, y)) != 0) != (tool == 7);
-      };
-      if (!changed(32, 32) || !changed(33, 32) || changed(34, 32) ||
-          changed(35, 32) || changed(44, 32) || (!stage && changed(33, 31)) ||
-          canvas.d.tools[stage].constScanLine(32)[44]) {
-        qWarning() << "Stroke region mismatch" << stage << tool;
-        return false;
-      }
-      if (tool == Canvas::Bucket &&
-          (!changed(0, 0) || qRed(mask.pixel(33, 32)) != 120 ||
-           canvas.d.tools[0].constScanLine(0)[0] != 8))
-        return false;
+  for (int tool : {2, 3, 5, 6, 7, Canvas::MatchTone, Canvas::Bucket}) {
+    canvas.tool = tool;
+    if (tool == Canvas::Eraser)
+      canvas.feather = 0;
+    auto &mask = canvas.d.layers.first().paint;
+    mask = QImage(canvas.d.size, QImage::Format_ARGB32_Premultiplied);
+    mask.fill(tool == 7 ? qRgb(0, 0, 0) : 0);
+    move(QEvent::MouseButtonPress, 32);
+    move(QEvent::MouseMove, 44);
+    move(QEvent::MouseButtonRelease, 44);
+    auto changed = [&](int x, int y) {
+      return (qAlpha(mask.pixel(x, y)) != 0) != (tool == 7);
+    };
+    if (!changed(32, 32) || !changed(33, 32) || changed(34, 32) ||
+        changed(35, 32) || changed(44, 32) || (changed(33, 31))) {
+      qWarning() << "Stroke region mismatch" << tool;
+      return false;
     }
+    if (tool == Canvas::Bucket &&
+        (!changed(0, 0) || qRed(mask.pixel(33, 32)) != canvas.brushValue()))
+      return false;
+  }
+  canvas.tool = Canvas::Bucket;
+  canvas.fillContiguous = false;
+  canvas.brushGray = 77;
+  canvas.d.layers.first().paint.fill(0);
+  move(QEvent::MouseButtonPress, 32);
+  move(QEvent::MouseButtonRelease, 32);
+  auto &fillMask = canvas.d.layers.first().paint;
+  if (qRed(fillMask.pixel(44, 32)) != 77 || qAlpha(fillMask.pixel(34, 32)) ||
+      qAlpha(fillMask.pixel(33, 31)) || qRed(fillMask.pixel(33, 32)) != 77)
+    return false;
   QImage corners(2, 2, QImage::Format_Grayscale8);
   corners.fill(0);
   corners.scanLine(0)[0] = corners.scanLine(1)[1] = 255;
   return !Canvas::connectedArea(corners, {0, 0}, 50).constScanLine(1)[1];
 }
+bool checkToneAlpha() {
+  QImage ramp(256, 1, QImage::Format_ARGB32_Premultiplied);
+  for (int i = 0; i < 256; ++i)
+    ramp.setPixel(i, 0, qRgb(i, i, i));
+  for (auto target : {ToneAlpha::White, ToneAlpha::Black}) {
+    auto pixels = ramp;
+    ToneAlpha{target}.apply(pixels);
+    for (int i = 0; i < 256; ++i) {
+      QRgb expected = target == ToneAlpha::White ? qRgba(0, 0, 0, 255 - i)
+                                                  : qRgba(i, i, i, i);
+      if (pixels.pixel(i, 0) != expected)
+        return false;
+    }
+    pixels = ramp;
+    ToneAlpha{target, 30, true}.apply(pixels);
+    for (int i = 0; i < 256; ++i) {
+      bool clear = target == ToneAlpha::White ? i >= 225 : i <= 30;
+      if (pixels.pixel(i, 0) != (clear ? 0 : ramp.pixel(i, 0)))
+        return false;
+    }
+    pixels.fill(qRgba(64, 64, 64, 128));
+    ToneAlpha{target}.apply(pixels);
+    if (qAlpha(pixels.pixel(0, 0)) != 64)
+      return false;
+    ToneAlpha{target, 255}.apply(pixels);
+    if (pixels.pixel(0, 0))
+      return false;
+  }
+  return true;
+}
 int smoke(Studio &w) {
-  if (!checkClonePreview())
+  {
+    Canvas empty;
+    bool opened = false;
+    empty.openPaths = [&](QStringList) { opened = true; };
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(10, 10), QPointF(10, 10),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&empty, &press);
+    if (opened || empty.drag)
+      return 218;
+  }
+  if (!checkToneAlpha())
+    return 180;
+  if (!checkTipPreview())
     return 78;
   if (!checkBrushOpacity())
     return 71;
@@ -3261,16 +4632,13 @@ int smoke(Studio &w) {
   for (int width : {704, 600, 1180}) {
     w.resize(width, 700);
     QApplication::processEvents();
-    for (auto a : w.top->actions()) {
-      auto button = qobject_cast<QToolButton *>(w.top->widgetForAction(a));
-      if (a->isVisible() && button &&
-          (!button->isVisible() ||
-           button->width() < button->sizeHint().width()))
-        return 31;
-    }
+    if (w.top->actions().size() != 1 ||
+        w.modes->mapTo(&w, w.modes->rect().topRight()).x() >= w.width())
+      return 31;
     if (!w.views->button(3)->isVisible())
       return 32;
   }
+  const int toolbarHeight = w.top->height();
   if (w.views->checkedId() != 2)
     return 14;
   for (int id : {0, 1, 3, 3, 2}) {
@@ -3291,15 +4659,34 @@ int smoke(Studio &w) {
     QKeyEvent ev(type, code, mods);
     QApplication::sendEvent(t, &ev);
   };
-  w.legendAction->trigger();
-  if (!c->isAncestorOf(w.legend) || !w.legend->isVisible())
-    return 52;
-  w.legend->closeButton->click();
-  if (w.legendAction->isChecked() || w.legend->isVisible())
-    return 53;
   auto tabs = w.findChild<QTabWidget *>("toneTabs");
-  if (!tabs || tabs->currentIndex() != 0 || w.stage->count() != 2)
+  if (!tabs || tabs->currentIndex() != 0 ||
+      tabs->count() != 3 || tabs->tabText(2) != "Texture" ||
+      w.side->itemAt(w.side->count() - 2)->widget() != w.layerList->parentWidget())
     return 54;
+  auto imagePanel = w.side->itemAt(1)->widget();
+  if (!imagePanel->isAncestorOf(w.values["Tones"]) ||
+      !imagePanel->isAncestorOf(w.swatches["Ink"]) ||
+      !imagePanel->isAncestorOf(w.swatches["Paper"]) ||
+      w.values["Tones"]->accessibleName() != "Grays")
+    return 202;
+  auto imageHeader = static_cast<QToolButton *>(w.side->itemAt(0)->widget());
+  imageHeader->click();
+  QApplication::processEvents();
+  if (!w.lock->isChecked() || w.lock->icon().isNull() ||
+      w.W->x() >= w.lock->x() || w.lock->x() >= w.H->x())
+    return 205;
+  w.W->setValue(256);
+  if (w.H->value() != 128)
+    return 206;
+  w.lock->click();
+  w.W->setValue(128);
+  if (w.H->value() != 128)
+    return 207;
+  w.lock->click();
+  if (w.H->value() != 64)
+    return 217;
+  imageHeader->click();
   tabs->setCurrentIndex(1);
   w.values["Shadows"]->setValue(8);
   tabs->setCurrentIndex(0);
@@ -3307,33 +4694,34 @@ int smoke(Studio &w) {
     return 55;
   w.values["Shadows"]->setValue(0);
   if (w.method->currentText() != "Floyd–Steinberg" ||
-      tabs->isAncestorOf(w.checks["Median"]) ||
-      tabs->isAncestorOf(w.values["Edge"]))
+      !tabs->widget(2)->isAncestorOf(w.checks["Median"]) ||
+      !tabs->widget(2)->isAncestorOf(w.values["Smooth"]) ||
+      !tabs->widget(2)->isAncestorOf(w.values["Edge"]))
     return 57;
-  w.selectTool(5, "Clone");
+  w.selectTool(5);
   c->anchored = true;
   c->setAttribute(Qt::WA_UnderMouse, true);
   c->mouse = c->origin() + QPointF(10, 10) * c->zoom;
-  if (!c->canPreviewClone())
+  if (!c->canPreviewTip())
     return 79;
   key(c, Qt::Key_Alt, Qt::AltModifier);
-  if (!c->sampling || c->canPreviewClone())
+  if (!c->sampling || c->canPreviewTip())
     return 80;
   key(c, Qt::Key_Alt, Qt::NoModifier, QEvent::KeyRelease);
-  if (!c->canPreviewClone())
+  if (!c->canPreviewTip())
     return 81;
   w.shapeButton->menu()->actions()[1]->trigger();
-  if (c->shape != Canvas::Square || c->cloneKey().shape != Canvas::Square)
+  if (c->shape != Canvas::Square || c->previewKey().shape != Canvas::Square)
     return 82;
-  w.selectTool(2, "Brush");
+  w.selectTool(Canvas::Pencil);
   if (c->shape != Canvas::Circle)
     return 83;
-  w.selectTool(5, "Clone");
+  w.selectTool(5);
   if (c->shape != Canvas::Square)
     return 84;
   w.setShape(Canvas::Circle);
   c->anchored = false;
-  w.selectTool(0, "Pan");
+  w.selectTool(0);
   auto black = w.values["Black"];
   key(black, Qt::Key_Up, Qt::ShiftModifier);
   if (black->value() != 10)
@@ -3399,6 +4787,10 @@ int smoke(Studio &w) {
       return 99;
     c->picking = 0;
   }
+  auto compareButton = w.findChild<QPushButton *>("comparePatterns");
+  if (!compareButton || compareButton->x() <= w.method->geometry().right() ||
+      abs(compareButton->geometry().center().y() - w.method->geometry().center().y()) > 1)
+    return 222;
   int originalMethod = w.method->currentIndex();
   w.method->showPopup();
   QApplication::processEvents();
@@ -3464,6 +4856,18 @@ int smoke(Studio &w) {
   c->fit = true;
   c->scaleFit();
   wait();
+  bool opened = false;
+  QTimer::singleShot(0, &w, [&] {
+    if (auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+      opened = dialog->windowTitle() == "Compare patterns";
+      dialog->reject();
+    }
+  });
+  compareButton->click();
+  if (!opened)
+    return 223;
+  w.activateWindow();
+  QApplication::processEvents();
   bool compared = false;
   QTimer::singleShot(0, &w, [&] {
     if (auto dialog =
@@ -3511,21 +4915,34 @@ int smoke(Studio &w) {
     qWarning() << "Compare patterns layout or selection failed";
     return 45;
   }
-  c->tool = 1;
-  auto applyCrop = w.findChild<QPushButton *>("applyCrop");
-  if (!applyCrop || applyCrop->isEnabled())
+  w.activateWindow();
+  QApplication::processEvents();
+  auto cropTool = w.toolActions.value(1);
+  cropTool->trigger();
+  if (c->selection != im.rect())
     return 46;
-  pointer(QEvent::MouseButtonPress, pt);
-  pointer(QEvent::MouseMove, pt + QPointF(60, 60));
-  pointer(QEvent::MouseButtonRelease, pt + QPointF(60, 60));
-  if (!applyCrop->isEnabled())
+  auto knob = c->grip(Canvas::rotationHandle);
+  auto rotated = knob + QPointF(90, 0);
+  pointer(QEvent::MouseButtonPress, knob);
+  pointer(QEvent::MouseMove, rotated);
+  pointer(QEvent::MouseButtonRelease, rotated);
+  if (!c->angle || c->selection != im.rect())
     return 47;
-  applyCrop->click();
+  key(c, Qt::Key_Escape);
+  if (c->tool || c->angle || c->selection.isValid())
+    return 91;
+  cropTool->trigger();
+  auto from = c->grip(0), to = from + QPointF(6, 4) * c->zoom;
+  pointer(QEvent::MouseButtonPress, from);
+  pointer(QEvent::MouseMove, to);
+  pointer(QEvent::MouseButtonRelease, to);
+  key(c, Qt::Key_Return);
   wait();
-  if (applyCrop->isEnabled() || w.d.size == im.size())
+  if (w.d.size != QSize(122, 60) || c->tool)
     return 48;
   w.history(false);
   wait();
+  cropTool->trigger();
   c->selection = QRect(12, 10, 60, 40);
   auto moveGrip = [&](int grip, QPoint diff) {
     auto from = c->grip(grip), to = from + QPointF(diff) * c->zoom;
@@ -3538,13 +4955,42 @@ int smoke(Studio &w) {
   moveGrip(4, {1, 2});
   if (c->selection != QRect(15, 15, 62, 37))
     return 33;
-  c->aspect = 1;
-  moveGrip(8, {-12, -5});
-  if (c->selection.width() != c->selection.height())
-    return 34;
-  c->aspect = 0;
-  c->clearCrop();
+  // Even a crop against an edge must have source pixels at every corner.
+  for (auto rect : {im.rect(), QRect(0, 2, 5, 62), QRect(56, 0, 72, 17)}) {
+    c->selection = rect;
+    for (int degrees = -180; degrees <= 180; degrees += 3) {
+      c->angle = degrees;
+      auto bounds = c->cropRotation().inverted().mapRect(QRectF(rect));
+      if (!QRectF(im.rect()).adjusted(-1e-6, -1e-6, 1e-6, 1e-6).contains(bounds))
+        return 94;
+    }
+  }
+  c->selection = im.rect();
+  c->angle = 33;
+  auto expectedPlacement = c->cropRotation();
+  key(c, Qt::Key_Return);
+  wait();
+  Doc solid = w.d;
+  solid.src.fill(Qt::white);
+  solid.layers.first().image = solid.src;
+  auto rotatedImage = ::render(solid).original;
+  for (int y = 0; y < rotatedImage.height(); ++y)
+    for (int x = 0; x < rotatedImage.width(); ++x)
+      if (qRed(rotatedImage.pixel(x, y)) < 254)
+        return 95;
+  if (w.d.transform() != expectedPlacement || c->tool ||
+      !w.writeProject(base + "-rotation.dstudio"))
+    return 92;
+  {
+    Studio restored;
+    restored.load(base + "-rotation.dstudio");
+    if (restored.d.transform() != w.d.transform())
+      return 93;
+  }
+  w.history(false);
+  wait();
   c->tool = 2;
+  c->brushGray = 255;
   pointer(QEvent::MouseButtonPress, pt);
   w.timer.stop();
   w.launch();
@@ -3555,36 +5001,50 @@ int smoke(Studio &w) {
   pointer(QEvent::MouseButtonRelease, pt + QPointF(30, 0));
   w.history(false);
   wait();
-  w.left->actions().at(6)->trigger();
+  w.toolActions.value(Canvas::MatchTone)->trigger();
   QApplication::processEvents();
-  if (!w.options->isVisible() || !w.rows["Tolerance"]->isVisible() ||
-      w.stage->isEnabled())
+  if (!w.options->isVisible() || !w.rows["Tolerance"]->isVisible())
     return 58;
   w.resize(600, 700);
   QApplication::processEvents();
-  if (!w.toolName->font().bold() ||
-      w.rows["Brush"]->x() - w.toolName->geometry().right() < 9)
+  if (w.top->height() != toolbarHeight || !w.nextOptions->isVisible() ||
+      w.rows["TipSize"]->x() <= w.shapeButton->geometry().right())
     return 72;
-  for (auto name : {"Brush", "Opacity", "Tolerance"}) {
-    auto row = w.rows[name];
-    if (!row->isVisible() ||
-        row->mapTo(&w, row->rect().topRight()).x() >= w.width())
+  auto feather = w.rows["Feather"]->findChild<QSpinBox *>();
+  if (c->feather != 0)
+    return 99;
+  feather->setValue(43);
+  w.toolActions.value(Canvas::Paintbrush)->trigger();
+  if (c->feather != 60)
+    return 100;
+  w.toolActions.value(Canvas::MatchTone)->trigger();
+  if (c->feather != 43)
+    return 101;
+  feather->setValue(0);
+  QApplication::processEvents();
+  auto reachable = [&w](QWidget *row) {
+    w.toolScroll->ensureWidgetVisible(row, 0, 0);
+    auto viewport = w.toolScroll->viewport();
+    return row->isVisible() && viewport->rect().contains(
+        QRect(row->mapTo(viewport, QPoint()), row->size()));
+  };
+  for (auto name : {"TipSize", "Opacity", "Feather", "Tolerance"})
+    if (!reachable(w.rows[name]))
       return 66;
-  }
   w.resize(1180, 700);
   QApplication::processEvents();
-  w.left->actions().last()->trigger();
-  if (c->tool != Canvas::Bucket || w.connected->isVisible() ||
-      w.shapeButton->isVisible() || w.rows["Brush"]->isVisible() ||
-      w.rows["Opacity"]->isVisible() || !w.rows["Tolerance"]->isVisible() ||
-      w.stage->isEnabled())
+  w.toolActions.value(Canvas::Bucket)->trigger();
+  if (c->tool != Canvas::Bucket || !w.connected->isVisible() ||
+      !w.connected->isChecked() || !w.currentColor->isVisible() ||
+      w.shapeButton->isVisible() || w.rows["TipSize"]->isVisible() ||
+      w.rows["Opacity"]->isVisible() || !w.rows["Tolerance"]->isVisible())
     return 94;
-  w.left->actions().at(2)->trigger();
+  w.toolActions.value(Canvas::Pencil)->trigger();
   w.connected->click();
   if (!c->contiguous || !w.rows["Tolerance"]->isVisible())
     return 95;
   w.connected->click();
-  w.left->actions().at(6)->trigger();
+  w.toolActions.value(Canvas::MatchTone)->trigger();
   int sizeBefore = c->diameter;
   key(c, Qt::Key_BraceRight, Qt::ShiftModifier);
   if (c->tolerance != 17 || c->diameter != sizeBefore)
@@ -3606,8 +5066,6 @@ int smoke(Studio &w) {
     if (c->f.adjusted.constScanLine(32)[x] != (abs(v - tone) <= 16 ? tone : v))
       return 59;
   }
-  if (c->f.overlay.pixelColor(15, 32).rgb() != editColors[7].rgb())
-    return 60;
   w.history(false);
   wait();
   if (c->f.adjusted != originalTones)
@@ -3626,24 +5084,63 @@ int smoke(Studio &w) {
     return 62;
   w.history(false);
   wait();
-  w.left->actions().at(2)->trigger();
+  w.toolActions.value(Canvas::Pencil)->trigger();
   if (c->opacity != 100 || w.rows["Tolerance"]->isVisible())
     return 63;
   QApplication::processEvents();
-  if (w.left->actions().size() != 8 || w.toolName->text() != "Brush" ||
-      !w.bucket->isVisible() || !w.graySlider->isVisible())
+  if (w.left->actions().mid(0, 5) != QList<QAction *>{w.toolActions.value(0),
+        w.toolActions.value(Canvas::Move), w.marqueeAction, w.toolActions.value(1),
+        w.transformAction} || c->cursor().shape() != Qt::BlankCursor)
+    return 198;
+  if (w.left->actions().size() != 13 || c->tool != Canvas::Pencil ||
+      !w.currentColor->isVisible() || !w.backColor->isVisible() ||
+      w.graySlider->isVisible())
     return 73;
+  const auto colorRevision = w.serial;
+  const auto colorHistory = w.undo.size();
+  key(c, Qt::Key_D);
+  w.backColor->click();
+  w.graySlider->setValue(170);
+  w.picker->close();
+  if (c->brushValue() != 0 || c->brushValue(true) != 170)
+    return 115;
+  key(c, Qt::Key_X);
+  if (c->brushValue() != 170 || c->brushValue(true) != 0)
+    return 116;
+  key(c, Qt::Key_D);
+  if (c->brushValue() != 0 || c->brushValue(true) != 255 ||
+      w.serial != colorRevision || w.undo.size() != colorHistory)
+    return 117;
+  w.currentColor->click();
   w.graySlider->setValue(90);
   if (c->brushValue() != 90)
     return 74;
-  w.setBrushGray(QColor(70, 120, 240));
-  w.setBrushGray({});
-  if (w.graySlider->value() != qGray(70, 120, 240))
+  for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+    QMouseEvent click(type, QPointF(105, 5), QPointF(105, 5), Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(w.graySlider, &click);
+  }
+  if (abs(c->brushValue() - 128) > 1 || w.picker->isVisible())
     return 75;
+  for (auto modifier : {Qt::ControlModifier, Qt::MetaModifier}) {
+#ifndef Q_OS_MAC
+    if (modifier == Qt::MetaModifier)
+      continue;
+#endif
+    auto pos = atPixel(90);
+    int priorColor = c->brushValue();
+    auto previousSerial = w.serial;
+    for (auto button : {Qt::LeftButton, Qt::RightButton}) {
+      QMouseEvent press(QEvent::MouseButtonPress, pos, pos, button, button, modifier);
+      QApplication::sendEvent(c, &press);
+      if (c->drag || w.serial != previousSerial || c->brushValue() != priorColor)
+        return 154;
+    }
+  }
   auto sample = [&](int x) {
     auto revision = w.serial;
     auto depth = w.undo.size();
-    auto mask = c->d.mask[c->stage];
+    auto mask = c->d.layers.at(c->d.selected).paint;
     auto pos = atPixel(x);
     key(c, Qt::Key_Alt, Qt::AltModifier);
     QMouseEvent click(QEvent::MouseButtonPress, pos, pos, Qt::LeftButton,
@@ -3665,8 +5162,17 @@ int smoke(Studio &w) {
     pointer(QEvent::MouseButtonRelease, pos);
     key(c, Qt::Key_Alt, Qt::NoModifier, QEvent::KeyRelease);
     return picked && outlined && !c->sampling && revision == w.serial &&
-           depth == w.undo.size() && c->d.mask[c->stage] == mask;
+           depth == w.undo.size() && c->d.layers.at(c->d.selected).paint == mask;
   };
+  w.toolActions.value(Canvas::Bucket)->trigger();
+  if (!sample(23) || c->brushValue() != c->f.adjusted.constScanLine(32)[23] ||
+      w.currentColor->icon().pixmap(18, 18).toImage().pixelColor(9, 9).red() !=
+          c->brushValue())
+    return 106;
+  w.connected->click();
+  if (c->fillContiguous)
+    return 107;
+  w.toolActions.value(Canvas::Pencil)->trigger();
   if (!sample(17) ||
       w.graySlider->value() != c->f.adjusted.constScanLine(32)[17])
     return 76;
@@ -3687,28 +5193,18 @@ int smoke(Studio &w) {
     return 84;
   c->fit = true;
   c->scaleFit();
-  int chosen = c->brushValue();
-  w.stage->setCurrentIndex(1);
-  if (!sample(0) || !sample(127) || w.bucket->isVisible() ||
-      w.rows["Opacity"]->isVisible() || !w.tones[1]->isVisible() ||
-      w.tones[2]->isVisible() ||
-      !w.tones[c->f.result.pixelIndex(127, 32)]->isChecked())
-    return 77;
-  w.stage->setCurrentIndex(0);
-  if (c->brushValue() != chosen || !w.rows["Opacity"]->isVisible())
-    return 78;
   w.resize(600, 700);
   for (int count : {2, 4, 8, 16, 17, 256}) {
     w.values["Tones"]->setValue(count);
     wait();
     QApplication::processEvents();
-    for (auto name : {"Brush", "Color", "Opacity"}) {
+    for (auto name : {"TipSize", "Opacity"}) {
       auto row = w.rows[name];
-      if (!row->isVisible() ||
-          row->mapTo(&w, row->rect().topRight()).x() >= w.width())
+      if (!reachable(row))
         return 79;
     }
-    if (w.bucket->isVisible() != (count > 16) ||
+    w.currentColor->click();
+    if (!w.currentColor->isVisible() ||
         w.graySlider->isVisible() != (count > 16))
       return 80;
     for (int i = 0; i < w.tones.size(); ++i)
@@ -3719,14 +5215,38 @@ int smoke(Studio &w) {
       if (!w.tones[6]->isChecked() || c->brushValue() != 102)
         return 82;
     }
+    w.picker->close();
   }
+  w.toolActions.value(Canvas::Paintbrush)->trigger();
+  w.connected->click();
+  w.values["Tones"]->setValue(16);
+  wait();
+  if (c->tool != Canvas::Paintbrush)
+    return 96;
+  auto scroll = w.toolScroll->horizontalScrollBar();
+  if (scroll->maximum() <= 0 || !w.nextOptions->isEnabled())
+    return 97;
+  for (int i = 0; i < 6 && w.nextOptions->isEnabled(); ++i)
+    w.nextOptions->click();
+  auto tolerance = w.rows["Tolerance"];
+  if (scroll->value() != scroll->maximum() || !w.previousOptions->isEnabled() ||
+      tolerance->mapTo(&w, tolerance->rect().topRight()).x() >= w.width())
+    return 200;
+  w.previousOptions->click();
+  if (scroll->value() == scroll->maximum())
+    return 201;
+  w.connected->click();
+  w.values["Tones"]->setValue(256);
+  w.toolActions.value(Canvas::Pencil)->trigger();
+  if (w.rows["Feather"]->isVisible())
+    return 98;
   w.graySlider->setValue(255);
   w.resize(1180, 700);
-  w.left->actions().at(6)->trigger();
+  w.toolActions.value(Canvas::MatchTone)->trigger();
   if (c->opacity != 50)
     return 64;
-  w.left->actions().at(0)->trigger();
-  if (w.options->isVisible())
+  w.toolActions.value(0)->trigger();
+  if (w.options->isVisible() || w.top->height() != toolbarHeight)
     return 65;
   c->smoothSource = QImage(24, 24, QImage::Format_Grayscale8);
   c->smoothSource.fill(0);
@@ -3749,17 +5269,33 @@ int smoke(Studio &w) {
           return 3;
   }
   auto normal = c->f.adjusted;
-  auto toneSlider = w.rows["Tones"]->findChild<QSlider *>();
+  auto lowSlider = w.rows["Low"]->findChild<QSlider *>();
+  auto scrollControl = [](QWidget *control, int delta) {
+    QPointF center = control->rect().center();
+    QWheelEvent scroll(center, control->mapToGlobal(center), {}, {0, delta},
+                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(control, &scroll);
+  };
+  auto tonesInput = w.values["Tones"];
+  const int tonesBefore = tonesInput->value();
+  const int grayBefore = w.graySlider->value();
+  const int methodBefore = w.method->currentIndex();
+  int sliderBefore = lowSlider->value();
+  scrollControl(lowSlider, sliderBefore ? -120 : 120);
+  scrollControl(w.graySlider, grayBefore ? -120 : 120);
+  scrollControl(tonesInput, -120);
+  scrollControl(w.method, methodBefore ? 120 : -120);
+  if (tonesInput->value() != tonesBefore || lowSlider->value() != sliderBefore ||
+      w.graySlider->value() != grayBefore || w.method->currentIndex() != methodBefore)
+    return 108;
   auto initialBits = c->f.bits;
-  toneSlider->setSliderDown(true);
-  toneSlider->setValue(4);
+  tonesInput->setValue(4);
   wait();
   if (c->f.adjusted == normal || c->f.bits == initialBits ||
       c->f.result.colorCount() != 2)
     return 68;
-  toneSlider->setValue(256);
+  tonesInput->setValue(256);
   wait();
-  toneSlider->setSliderDown(false);
   if (c->f.adjusted != normal || c->f.bits != initialBits)
     return 69;
   auto original = c->f.original;
@@ -3788,16 +5324,16 @@ int smoke(Studio &w) {
     return 51;
   c->diameter = 1;
   c->tool = 2;
+  c->brushGray = 255;
+  c->opacity = 100;
   c->dab({4, 4});
-  w.stage->setCurrentIndex(1);
-  c->tool = 2;
-  c->brushBit = 0;
+  c->brushGray = 0;
   c->dab({120, 50});
   w.set("Black", 83);
   w.set("Method", 1);
   wait();
   if (c->f.adjusted.constScanLine(4)[4] != 255 ||
-      c->f.result.pixelIndex(120, 50) || !c->f.marked[1])
+      c->f.result.pixelIndex(120, 50))
     return 4;
   c->selection = QRect(2, 2, 124, 60);
   w.crop();
@@ -3822,33 +5358,16 @@ int smoke(Studio &w) {
   c->dab({120, 50});
   w.changed();
   wait();
-  if (c->f.marked[1] ||
-      c->f.result.pixelIndex(120, 50) != c->f.bits.constScanLine(50)[120] / 255)
+  if (qAlpha(w.d.layers.at(w.d.selected).paint.pixel(120, 50)))
     return 12;
   c->tool = 2;
   c->dab({120, 50});
   w.changed();
   wait();
-  auto spot = w.top->findChild<QCheckBox *>("toneWarning");
-  auto resultKey = c->f.result.cacheKey();
-  auto revision = w.serial;
-  spot->click();
-  if (!c->spots || c->f.result.cacheKey() != resultKey || w.serial != revision)
-    return 56;
-  spot->click();
-  auto toggle = w.top->findChild<QCheckBox *>("editSwitch");
-  if (!toggle)
-    return 40;
-  toggle->click();
-  if (!c->marks || !w.editsAction->isChecked())
-    return 41;
-  w.editsAction->trigger();
-  if (c->marks || toggle->isChecked())
-    return 42;
   auto prior = w.d.p;
   w.findChild<QAction *>("resetAll")->trigger();
   wait();
-  if (w.d.p != defaults() || !c->f.marked[0] || !c->f.marked[1] ||
+  if (w.d.p != defaults() ||
       w.info->text().contains('%'))
     return 43;
   w.history(false);
@@ -3892,9 +5411,6 @@ int smoke(Studio &w) {
   w.dirty = false;
   w.load(base + ".dstudio");
   wait();
-  if (c->f.overlay.pixelColor(4, 4).rgb() != editColors[2].rgb() ||
-      c->f.overlay.pixelColor(120, 50).rgb() != editColors[2].rgb())
-    return 37;
   if (expected != c->f.result)
     return 6;
   for (int i = 0; i < 3; i++) {
@@ -3948,6 +5464,677 @@ int smoke(Studio &w) {
   QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
   if (Studio::windows().size() != 1 || !w.isVisible())
     return 77;
+  if (QApplication::platformName() == "offscreen") {
+    QApplication::clipboard()->clear();
+    for (int pass = 0; pass < 2; ++pass) {
+      QSettings settings(base + ".ini", QSettings::IniFormat);
+      NewDocumentDialog dialog(&w, settings);
+      auto presets = dialog.findChild<QListWidget *>();
+      auto fields = dialog.findChildren<QSpinBox *>();
+      auto button = [&](QString name) -> QPushButton * {
+        for (auto b : dialog.findChildren<QPushButton *>())
+          if (b->text() == name)
+            return b;
+        return nullptr;
+      };
+      if (button("Use Clipboard Dimensions") || fields.size() != 2 ||
+          dialog.dimensions() != QSize(1024, 1024) || button("−")->isEnabled())
+        return 110;
+      if (!pass) {
+        for (auto field : fields)
+          field->setValue(32000);
+        if (button("Create")->isEnabled() || button("＋ Add Size")->isEnabled())
+          return 111;
+        fields.first()->setValue(345);
+        fields.last()->setValue(678);
+        button("＋ Add Size")->click();
+        if (button("＋ Add Size")->isEnabled())
+          return 112;
+      } else {
+        presets->setCurrentRow(presets->count() - 1);
+        if (dialog.dimensions() != QSize(345, 678))
+          return 113;
+        button("−")->click();
+        if (!button("＋ Add Size")->isEnabled() || button("−")->isEnabled())
+          return 114;
+      }
+    }
+    auto source = im.scaled(640, 320);
+    QApplication::clipboard()->setImage(source);
+    w.activateWindow();
+    QApplication::processEvents();
+    QTimer::singleShot(0, [] {
+      auto dialog = QApplication::activeModalWidget();
+      if (!dialog)
+        return;
+      for (auto button : dialog->findChildren<QPushButton *>())
+        if (button->text() == "Use Clipboard Dimensions")
+          button->click();
+      for (auto button : dialog->findChildren<QPushButton *>())
+        if (button->text() == "Create") {
+          button->click();
+          return;
+        }
+      dialog->close();
+    });
+    key(w.c, Qt::Key_N, Qt::ControlModifier);
+    auto blanks = Studio::windows();
+    blanks.removeAll(&w);
+    if (blanks.size() != 1 || blanks.first()->d.size != source.size() ||
+        blanks.first()->d.src.pixel(0, 0) != qRgb(255, 255, 255) ||
+        blanks.first()->dirty || blanks.first()->c->brushValue() != 0 ||
+        blanks.first()->c->tool != Canvas::Paintbrush)
+      return 109;
+    blanks.first()->close();
+    w.activateWindow();
+    QApplication::processEvents();
+    key(w.c, Qt::Key_V, Qt::ControlModifier | Qt::ShiftModifier);
+    auto docs = Studio::windows();
+    docs.removeAll(&w);
+    if (docs.size() != 1 || docs.first()->d.src != source ||
+        !docs.first()->dirty || !w.dirty || w.undo.size() != historySize)
+      return 90;
+    reply(QMessageBox::Discard);
+    docs.first()->close();
+
+    w.load(base + ".png");
+    w.activateWindow();
+    Layer patch;
+    patch.image = QImage(16, 16, QImage::Format_ARGB32_Premultiplied);
+    patch.image.fill(QColor(80, 80, 80, 128));
+    patch.position.translate(20, 10);
+    patch.paint = QImage(im.size(), QImage::Format_ARGB32_Premultiplied);
+    patch.paint.fill(0);
+    patch.paint.setPixel(28, 18, qRgb(0, 0, 0));
+    w.addLayer(patch);
+    wait();
+    w.restoreMarquee({QRect(24, 14, 8, 8), 45});
+    c->setFocus();
+    QApplication::processEvents();
+    auto before = w.undo.size();
+    key(c, Qt::Key_C, Qt::ControlModifier | Qt::ShiftModifier);
+    if (QApplication::clipboard()->image() != c->f.result || w.undo.size() != before)
+      return 199;
+    key(c, Qt::Key_C, Qt::ControlModifier);
+    auto copied = QApplication::clipboard()->image();
+    if (copied.size() != QSize(12, 12) || qAlpha(copied.pixel(0, 0)) ||
+        copied.pixel(6, 6) != qRgb(0, 0, 0) || qAlpha(copied.pixel(5, 5)) != 128 ||
+        w.undo.size() != before)
+      return 160;
+    key(c, Qt::Key_X, Qt::ControlModifier);
+    wait();
+    if (qAlpha(w.d.layers.at(1).image.pixel(8, 8)) ||
+        qAlpha(w.d.layers.at(1).paint.pixel(28, 18)) ||
+        !qAlpha(w.d.layers.at(1).image.pixel(2, 2)) || w.d.layers.first().image != im)
+      return 161;
+    key(c, Qt::Key_V, Qt::ControlModifier);
+    wait();
+    if (w.d.selected != 2 || w.d.layers.last().image != copied ||
+        w.d.layers.last().position.map(QPoint()) != QPoint(22, 12))
+      return 162;
+    w.history(false);
+    w.history(false);
+    wait();
+    if (w.d.layers.size() != 2 || w.d.layers.last().paint != patch.paint ||
+        w.d.layers.last().image != patch.image)
+      return 163;
+
+    w.restoreMarquee({QRect(24, 14, 8, 8), 45});
+    c->setFocus();
+    key(c, Qt::Key_E);
+    if (c->tool != Canvas::Eraser || !w.allLayers->isVisible() ||
+        w.allLayers->isChecked() || !w.rows["Feather"]->isVisible())
+      return 171;
+    w.resize(1024, 700);
+    QApplication::processEvents();
+    if (w.top->height() != toolbarHeight || w.nextOptions->isVisible() ||
+        w.views->button(0)->height() != w.rows["Opacity"]->height() ||
+        w.connected->mapTo(&w, w.connected->rect().topRight()).x() >= w.width() ||
+        w.connected->mapTo(&w, w.connected->rect().center()).y() !=
+            w.views->button(0)->mapTo(&w, w.views->button(0)->rect().center()).y())
+      return 176;
+    for (auto name : {"TipSize", "Opacity", "Feather"}) {
+      auto row = w.rows[name];
+      auto slider = row->findChild<QSlider *>();
+      auto label = row->findChild<QLabel *>();
+      auto number = row->findChild<QSpinBox *>();
+      if (row->width() > 155 || row->height() > 36 ||
+          label->geometry().bottom() >= slider->y() ||
+          slider->geometry().right() >= number->x())
+        return 177;
+    }
+    c->contiguous = false;
+    c->diameter = 18;
+    c->feather = 0;
+    c->opacity = 100;
+    auto erase = [&] {
+      auto point = c->origin() + c->zoom * QPointF(28.5, 18.5);
+      pointer(QEvent::MouseButtonPress, point);
+      pointer(QEvent::MouseMove, point + QPointF(c->zoom, 0));
+      pointer(QEvent::MouseButtonRelease, point);
+      wait();
+    };
+    erase();
+    if (qAlpha(w.d.layers.at(1).image.pixel(8, 8)) ||
+        qAlpha(w.d.layers.at(1).paint.pixel(28, 18)) ||
+        w.d.layers.first().image != im || w.undo.size() != before + 1)
+      return 172;
+    w.history(false);
+    wait();
+    w.allLayers->click();
+    erase();
+    if (qAlpha(w.d.layers.first().image.pixel(28, 18)) ||
+        qAlpha(w.d.layers.last().image.pixel(8, 8)) ||
+        qAlpha(w.d.layers.last().paint.pixel(28, 18)) ||
+        w.d.layers.first().image.pixel(22, 12) != im.pixel(22, 12) ||
+        w.d.layers.last().image.pixel(2, 2) != patch.image.pixel(2, 2) ||
+        w.undo.size() != before + 1 || w.d.src != im)
+      return 173;
+    w.history(false);
+    wait();
+    if (w.d.layers.first().image != im || w.d.layers.last().paint != patch.paint ||
+        w.d.layers.last().image != patch.image)
+      return 174;
+    w.allLayers->click();
+    c->setFocus();
+    QApplication::clipboard()->setImage(source);
+    key(c, Qt::Key_V, Qt::ControlModifier);
+    wait();
+    if (w.d.selected != 2 || w.d.layers.last().image.size() != source.size() ||
+        w.d.layers.last().position.map(QPoint()) != QPoint(-256, -128))
+      return 164;
+  }
+  // Exercise the actual tools on a transparent layer over a photograph.
+  w.load(base + ".png");
+  w.activateWindow();
+  for (auto button : w.panel->findChildren<QToolButton *>())
+    if (button->text() == "Layers")
+      button->setChecked(true);
+  w.panel->ensureWidgetVisible(w.layerList);
+  Layer ink;
+  ink.name = "Ink";
+  w.addLayer(ink);
+  wait();
+  if (w.layerList->count() != 2 || w.layerList->item(0)->icon().isNull() ||
+      w.d.selected != 1 || w.d.layers.first().image != im)
+    return 120;
+  auto dragBetween = [&](QPointF a, QPointF b) {
+    pointer(QEvent::MouseButtonPress, a);
+    pointer(QEvent::MouseMove, b);
+    pointer(QEvent::MouseButtonRelease, b);
+  };
+  auto canvasPoint = [&](int x, int y) {
+    return c->origin() + c->zoom * QPointF(x + .5, y + .5);
+  };
+  w.toolActions.value(Canvas::Marquee)->trigger();
+  dragBetween(canvasPoint(8, 8), canvasPoint(23, 23));
+  if (c->marquee != QRect(8, 8, 16, 16))
+    return 121;
+  auto beforeSelection = w.serial;
+  auto beforeHistory = w.undo.size();
+  dragBetween(c->grip(4), c->grip(4) + QPointF(25, 4) * c->zoom);
+  if (c->marquee != QRect(33, 12, 16, 16))
+    return 141;
+  dragBetween(c->grip(5), c->grip(5) + QPointF(8, 0) * c->zoom);
+  dragBetween(c->grip(8), c->grip(8) + QPointF(4, 2) * c->zoom);
+  if (c->marquee != QRect(33, 12, 28, 18))
+    return 142;
+  auto pivot = c->grip(4);
+  auto rotationStart = c->grip(Canvas::rotationHandle);
+  dragBetween(rotationStart, pivot + QPointF(pivot.y() - rotationStart.y(), 0));
+  if (abs(c->marqueeAngle - 90) > .01 || w.serial != beforeSelection ||
+      w.undo.size() != beforeHistory || !c->selectedPixels().contains({47, 8}) ||
+      c->selectedPixels().contains({34, 18}))
+    return 143;
+  w.toolActions.value(Canvas::Pencil)->trigger();
+  c->diameter = 60;
+  c->brushGray = 0;
+  c->contiguous = false;
+  dragBetween(canvasPoint(47, 20), canvasPoint(47, 21));
+  wait();
+  auto rotatedPaint = w.d.layers.at(1).paint;
+  if (!qAlpha(rotatedPaint.pixel(47, 8)) || qAlpha(rotatedPaint.pixel(34, 18)))
+    return 146;
+  key(c, Qt::Key_V);
+  auto moveDepth = w.undo.size();
+  auto sourceBox = c->marquee;
+  if (c->tool != Canvas::Move || !c->selection.isEmpty())
+    return 190;
+  dragBetween(canvasPoint(5, 5), canvasPoint(12, 12));
+  pointer(QEvent::MouseButtonPress, canvasPoint(47, 20));
+  pointer(QEvent::MouseMove, canvasPoint(87, 20));
+  QElapsedTimer previewWait;
+  previewWait.start();
+  while (c->moveBusy && previewWait.elapsed() < 3000)
+    QApplication::processEvents();
+  auto moving = w.d;
+  moving.layers[moving.selected].transformContent(moving.transform(),
+      QTransform::fromTranslate(40, 0), c->selectedPixels());
+  auto expectedMove = ::render(moving);
+  if (c->moveFrame.result != expectedMove.result || c->moveFrame.adjusted != expectedMove.adjusted ||
+      c->moveOffset != QPoint(40, 0) || w.undo.size() != moveDepth)
+    return 191;
+  key(c, Qt::Key_Escape);
+  pointer(QEvent::MouseButtonRelease, canvasPoint(87, 20));
+  if (c->marquee != sourceBox || !c->moveOffset.isNull() || w.undo.size() != moveDepth)
+    return 192;
+  dragBetween(canvasPoint(47, 20), canvasPoint(87, 20));
+  wait();
+  auto translated = w.d.layers.last().paint;
+  if (c->tool != Canvas::Move || c->marquee != sourceBox.translated(40, 0) ||
+      abs(c->marqueeAngle - 90) > .01 || w.undo.size() != moveDepth + 1 ||
+      qAlpha(translated.pixel(47, 8)) || !qAlpha(translated.pixel(87, 8)) ||
+      w.d.layers.first().image != im)
+    return 193;
+  w.history(false);
+  if (c->tool != Canvas::Move || c->marquee != sourceBox ||
+      w.d.layers.last().paint != rotatedPaint)
+    return 194;
+  w.history(true);
+  if (c->marquee != sourceBox.translated(40, 0) || w.d.layers.last().paint != translated)
+    return 195;
+  w.history(false);
+  wait();
+  key(c, Qt::Key_T, Qt::ControlModifier);
+  if (c->tool != Canvas::Transform || !c->movement().isIdentity())
+    return 144;
+  key(c, Qt::Key_Escape);
+  if (abs(c->marqueeAngle - 90) > .01)
+    return 145;
+  key(c, Qt::Key_T, Qt::ControlModifier);
+  dragBetween(c->grip(4), c->grip(4) + QPointF(40, 0) * c->zoom);
+  key(c, Qt::Key_Return);
+  wait();
+  auto movedPaint = w.d.layers.at(1).paint;
+  if (qAlpha(movedPaint.pixel(47, 8)) || !qAlpha(movedPaint.pixel(87, 8)) ||
+      qAlpha(movedPaint.pixel(74, 18)) || c->tool != Canvas::Marquee ||
+      abs(c->marqueeAngle - 90) > .01 || !c->selectedPixels().contains({87, 8}) ||
+      c->selectedPixels().contains({47, 8}))
+    return 147;
+  w.history(false);
+  w.history(false);
+  wait();
+  w.toolActions.value(Canvas::Marquee)->trigger();
+  dragBetween(canvasPoint(40, 30), canvasPoint(60, 40));
+  dragBetween(canvasPoint(8, 8), canvasPoint(23, 23));
+  if (c->marquee != QRect(8, 8, 16, 16) || c->marqueeAngle != 0)
+    return 148;
+  w.toolActions.value(Canvas::Pencil)->trigger();
+  c->brushGray = 0;
+  c->diameter = 60;
+  c->opacity = 100;
+  c->contiguous = false;
+  dragBetween(canvasPoint(16, 16), canvasPoint(18, 16));
+  wait();
+  auto alphaAt = [&](int x, int y) {
+    return qAlpha(w.d.layers.at(1).paint.pixel(x, y));
+  };
+  if (!alphaAt(10, 10) || alphaAt(24, 16) ||
+      c->f.adjusted.constScanLine(16)[16] != 0)
+    return 122;
+  w.toolActions.value(Canvas::Marquee)->trigger();
+  key(c, Qt::Key_D, Qt::ControlModifier);
+  dragBetween(canvasPoint(8, 8), canvasPoint(15, 23));
+  key(c, Qt::Key_T, Qt::ControlModifier);
+  if (c->tool != Canvas::Transform || c->selection != c->marquee)
+    return 123;
+  auto localStart = c->selection;
+  auto undoDepth = w.undo.size();
+  auto redoDepth = w.redo.size();
+  auto revisionStart = w.serial;
+  key(c, Qt::Key_Z, Qt::ControlModifier);
+  if (c->tool != Canvas::Transform || w.undo.size() != undoDepth)
+    return 149;
+  dragBetween(c->grip(4), c->grip(4) + QPointF(4, 0) * c->zoom);
+  auto localMoved = c->selection;
+  dragBetween(c->grip(8), c->grip(8) + QPointF(7, 8) * c->zoom);
+  auto localScaled = c->selection;
+  dragBetween(c->grip(Canvas::rotationHandle),
+              c->grip(Canvas::rotationHandle) + QPointF(35, 0));
+  auto localAngle = c->angle;
+  key(c, Qt::Key_Z, Qt::ControlModifier);
+  if (!localAngle || c->angle || c->selection != localScaled)
+    return 150;
+  w.history(false);
+  if (c->selection != localMoved)
+    return 151;
+  w.history(false);
+  if (c->selection != localStart)
+    return 152;
+  w.history(true);
+  w.history(true);
+  w.history(true);
+  if (c->selection != localScaled || c->angle != localAngle ||
+      w.undo.size() != undoDepth || w.redo.size() != redoDepth || w.serial != revisionStart)
+    return 153;
+  w.history(false);
+  w.history(false);
+  w.history(false);
+  dragBetween(c->grip(4), c->grip(4) + QPointF(30, 0) * c->zoom);
+  key(c, Qt::Key_Return);
+  wait();
+  if (alphaAt(10, 10) || !alphaAt(40, 10) || !alphaAt(18, 10) ||
+      c->marquee != localStart.translated(30, 0) || c->tool != Canvas::Marquee ||
+      c->selection != c->marquee)
+    return 124;
+  w.history(false);
+  wait();
+  if (!alphaAt(10, 10) || alphaAt(40, 10) || c->marquee != localStart)
+    return 125;
+  w.history(true);
+  wait();
+  if (c->marquee != localStart.translated(30, 0))
+    return 159;
+  key(c, Qt::Key_T, Qt::ControlModifier);
+  if (c->selection != localStart.translated(30, 0) || !c->movement().isIdentity())
+    return 160;
+  key(c, Qt::Key_Return);
+  key(c, Qt::Key_D, Qt::ControlModifier);
+  auto pixels = w.d.layers.at(1).paint.cacheKey();
+  key(c, Qt::Key_T, Qt::ControlModifier);
+  auto boxBefore = c->selection;
+  auto knobStart = c->grip(Canvas::rotationHandle);
+  dragBetween(knobStart, knobStart + QPointF(50, 0));
+  if (c->angle == 0 || boxBefore != QRect(16, 8, 30, 16))
+    return 126;
+  key(c, Qt::Key_Escape);
+  if (c->tool || !w.d.layers.at(1).paintPosition.isIdentity())
+    return 127;
+  key(c, Qt::Key_T, Qt::ControlModifier);
+  dragBetween(c->grip(8), c->grip(8) + QPointF(6, 4) * c->zoom);
+  dragBetween(c->grip(4), c->grip(4) + QPointF(-20, 0) * c->zoom);
+  key(c, Qt::Key_Return);
+  wait();
+  if (w.d.layers.at(1).paint.cacheKey() != pixels ||
+      w.d.layers.at(1).paintPosition.isIdentity())
+    return 128;
+  w.layerList->item(0)->setText("Marks");
+  w.layerOpacity->setValue(45);
+  wait();
+  auto composite = c->f.adjusted;
+  w.layerList->item(0)->setCheckState(Qt::Unchecked);
+  wait();
+  if (c->f.adjusted == composite || c->f.adjusted != ::render(w.d).adjusted)
+    return 129;
+  w.layerList->item(0)->setCheckState(Qt::Checked);
+  w.importLayer(base + ".png");
+  wait();
+  if (w.d.layers.size() != 3 || w.d.selected != 2 || c->f.adjusted == composite)
+    return 130;
+  if (!w.layerList->model()->moveRow({}, 0, {}, 2))
+    return 131;
+  wait();
+  if (w.d.layers.last().name != "Marks" || c->f.adjusted != composite)
+    return 132;
+  w.layerList->setCurrentRow(0);
+  w.panel->ensureWidgetVisible(w.layerList);
+  QApplication::processEvents();
+  auto originalLayer = w.d.layers.at(1);
+  auto scaled = QTransform::fromScale(.25, .25);
+  QPainterPath smallRegion;
+  smallRegion.addRect(0, 0, 5, 5);
+  if (!originalLayer.transformContent(scaled, QTransform::fromTranslate(6, 0),
+                                      smallRegion) ||
+      originalLayer.image.size() != im.size() ||
+      originalLayer.image.pixel(90, 43) != im.pixel(90, 43) ||
+      qAlpha(originalLayer.image.pixel(4, 4)) ||
+      originalLayer.image.pixel(28, 4) != im.pixel(4, 4))
+    return 136;
+  if (!w.writeProject(base + "-layers.dstudio"))
+    return 133;
+  auto layeredResult = c->f.result;
+  w.layerPercent->setFocus();
+  w.removeLayer->click();
+  if (w.d.layers.size() != 2)
+    return 134;
+  wait();
+  key(QApplication::focusWidget(), Qt::Key_Z, Qt::ControlModifier);
+  wait();
+  if (w.d.layers.size() != 3 || w.layerList->count() != 3 ||
+      w.d.selected != 2 || w.layerList->currentRow() != 0 ||
+      w.d.layers.last().name != "Marks" || c->f.result != layeredResult) {
+    qWarning() << "Layer undo" << w.d.layers.size() << w.layerList->count()
+               << w.d.selected << w.layerList->currentRow() << QApplication::focusWidget();
+    return 158;
+  }
+  key(QApplication::focusWidget(), Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+  wait();
+  if (w.layerList->count() != 2 || w.d.layers.size() != 2)
+    return 161;
+  w.layerList->setFocus();
+  w.removeLayer->click();
+  if (w.d.layers.size() != 1 || w.removeLayer->isEnabled())
+    return 162;
+  key(QApplication::focusWidget(), Qt::Key_Z, Qt::ControlModifier);
+  wait();
+  if (w.d.layers.size() != 2 || !w.removeLayer->isEnabled() ||
+      w.layerList->count() != 2)
+    return 163;
+  w.load(base + "-layers.dstudio");
+  wait();
+  if (w.d.layers.size() != 3 || w.d.selected != 2 ||
+      w.d.layers.last().opacity != 45 || w.d.layers.last().name != "Marks" ||
+      c->f.result != layeredResult || c->f.adjusted != composite)
+    return 135;
+  for (auto button : w.layerList->parentWidget()->findChildren<QPushButton *>())
+    if (button->text() == "Duplicate")
+      button->click();
+  if (w.d.layers.size() != 4 || w.d.selected != 3)
+    return 137;
+  w.toolActions.value(Canvas::Transform)->trigger();
+  c->initialCrop = c->selection;
+  c->handle = 8;
+  c->start = c->grip(8);
+  c->mouse = c->start + QPointF(36, 0) * c->zoom;
+  c->adjustTransform(true);
+  if (c->selection.size() != QSize(72, 40))
+    return 138;
+  c->angle = 30;
+  auto unchanged = w.d.layers.at(2).paintPosition;
+  w.applyTransform();
+  wait();
+  if (w.d.layers.at(2).paintPosition != unchanged ||
+      w.d.layers.at(3).paintPosition == unchanged)
+    return 139;
+  w.history(false);
+  wait();
+  if (w.d.layers.at(3).paintPosition != unchanged)
+    return 140;
+  auto big = im.scaled(384, 128);
+  if (!big.save(base + "-big.png"))
+    return 155;
+  w.importLayer(base + "-big.png");
+  wait();
+  auto placement = w.d.layers.last().position * w.d.transform();
+  if (c->tool != Canvas::Transform || c->selection != QRect(-128, -32, 384, 128) ||
+      placement != QTransform::fromTranslate(-128, -32) ||
+      !c->localUndo.isEmpty() || !c->localRedo.isEmpty())
+    return 156;
+  key(c, Qt::Key_Escape);
+  if (w.d.layers.last().image.size() != big.size())
+    return 157;
+  w.activateWindow();
+  c->setFocus();
+  QApplication::processEvents();
+  key(c, Qt::Key_1, Qt::ControlModifier);
+  if (c->fit || c->zoom != 1 / c->devicePixelRatioF())
+    return 181;
+  key(c, Qt::Key_V);
+  auto raw = w.d.layers.last().image;
+  auto depth = w.undo.size();
+  dragBetween(canvasPoint(20, 20), canvasPoint(20, 20));
+  dragBetween(canvasPoint(20, 20), canvasPoint(31, 13));
+  wait();
+  if (c->tool != Canvas::Move || !c->selection.isEmpty() || w.undo.size() != depth + 1 ||
+      w.d.layers.last().image.cacheKey() != raw.cacheKey() ||
+      w.d.layers.last().position * w.d.transform() != placement * QTransform::fromTranslate(11, -7))
+    return 196;
+  w.history(false);
+  wait();
+  if (w.d.layers.last().position * w.d.transform() != placement)
+    return 197;
+  auto initial = c->f.adjusted;
+  auto setTone = [&](bool accept) {
+    QTimer::singleShot(0, [accept] {
+      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog)
+        return;
+      dialog->findChild<QComboBox *>()->setCurrentIndex(1);
+      dialog->findChild<QSlider *>()->setValue(92);
+      dialog->done(accept ? QDialog::Accepted : QDialog::Rejected);
+    });
+    w.editTone(ToneAlpha::Black);
+    wait();
+  };
+  setTone(false);
+  if (w.undo.size() != depth || w.d.layers.last().tone.target != ToneAlpha::Off ||
+      c->f.adjusted != initial)
+    return 182;
+  setTone(true);
+  ToneAlpha expectedTone{ToneAlpha::Black, 92, true};
+  auto filtered = c->f.adjusted;
+  if (w.d.layers.last().tone != expectedTone || w.d.layers.last().image != raw ||
+      filtered == initial || w.undo.size() != depth + 1 ||
+      !w.writeProject(base + "-alpha.dstudio"))
+    return 183;
+  w.history(false);
+  wait();
+  if (c->f.adjusted != initial || w.d.layers.last().tone.target != ToneAlpha::Off)
+    return 184;
+  w.load(base + "-alpha.dstudio");
+  wait();
+  if (w.d.layers.last().tone != expectedTone || c->f.adjusted != filtered)
+    return 185;
+  w.editTone(ToneAlpha::Off);
+  wait();
+  if (c->f.adjusted != initial)
+    return 186;
+  w.load(base + ".png");
+  wait();
+  w.orient(false, Studio::Orientation::Clockwise);
+  wait();
+  if (w.d.size != im.size().transposed() || c->f.original.pixel(63, 0) != im.pixel(0, 0))
+    return 208;
+  w.orient(false, Studio::Orientation::Horizontal);
+  wait();
+  if (c->f.original.pixel(0, 0) != im.pixel(0, 0))
+    return 209;
+  w.history(false);
+  w.history(false);
+  wait();
+  Layer tile;
+  tile.image = QImage(7, 6, QImage::Format_ARGB32_Premultiplied);
+  tile.image.fill(Qt::white);
+  tile.image.setPixel(3, 3, qRgb(0, 0, 0));
+  tile.position.translate(16, 9);
+  w.addLayer(tile);
+  w.orient(true, Studio::Orientation::Clockwise);
+  if (w.d.size != im.size() || w.d.layers.last().bounds(w.d.transform()).size() != QSize(6, 7))
+    return 210;
+  w.orient(true, Studio::Orientation::Counterclockwise);
+  if (w.d.layers.last().position != tile.position)
+    return 211;
+  w.orient(true, Studio::Orientation::Vertical);
+  wait();
+  if (c->f.original.pixel(19, 11) != qRgb(0, 0, 0) || w.d.layers.first().image != im)
+    return 212;
+  w.restoreMarquee({QRect(18, 10, 3, 3), 45});
+  c->setFocus();
+  w.activateWindow();
+  QApplication::processEvents();
+  key(c, Qt::Key_I, Qt::ControlModifier);
+  wait();
+  if (w.d.layers.last().image.pixel(3, 3) != qRgb(255, 255, 255) ||
+      w.d.layers.last().image.pixel(0, 0) != qRgb(255, 255, 255) ||
+      w.d.layers.first().image != im || c->marquee.isEmpty())
+    return 213;
+  w.history(false);
+  w.restoreMarquee({QRect(19, 11, 1, 1), 0});
+  wait();
+  const auto blurDepth = w.undo.size();
+  auto testBlur = [&](bool accept) {
+    QTimer poll;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    bool previewed = false;
+    QObject::connect(&poll, &QTimer::timeout, &w, [&] {
+      auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      if (!dialog)
+        return;
+      if (elapsed.elapsed() > 3000) {
+        dialog->reject();
+        return;
+      }
+      if (previewed || c->f.original.pixel(19, 11) == qRgb(0, 0, 0))
+        return;
+      previewed = true;
+      auto slider = dialog->findChild<QSlider *>();
+      slider->setValue(2);
+      auto buttons = dialog->findChild<QDialogButtonBox *>();
+      buttons->button(accept ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel)->click();
+    });
+    poll.start(10);
+    w.applyFilter(Filter::GaussianBlur);
+    poll.stop();
+    wait();
+    return previewed;
+  };
+  if (!testBlur(false) || w.d.layers.last().image != tile.image ||
+      w.undo.size() != blurDepth || c->f.original.pixel(19, 11) != qRgb(0, 0, 0))
+    return 219;
+  // Radius 2 uses sigma 1. The center of a black impulse on white becomes 214.
+  if (!testBlur(true) || qRed(w.d.layers.last().image.pixel(3, 3)) != 214 ||
+      w.d.layers.last().image.pixel(4, 3) != qRgb(255, 255, 255) ||
+      w.d.layers.first().image != im || w.undo.size() != blurDepth + 1)
+    return 220;
+  w.history(false);
+  wait();
+  if (w.d.layers.last().image != tile.image)
+    return 221;
+  w.applyFilter(Filter::Blur);
+  wait();
+  if (qRed(w.d.layers.last().image.pixel(3, 3)) != 191 ||
+      qRed(w.d.layers.last().image.pixel(4, 3)) != 255)
+    return 214;
+  w.applyFilter(Filter::Sharpen);
+  if (qRed(w.d.layers.last().image.pixel(3, 3)) >= 191)
+    return 215;
+  c->clearMarquee();
+  w.applyFilter(Filter::Invert);
+  wait();
+  if (w.d.layers.last().image.pixel(0, 0) != qRgb(0, 0, 0) ||
+      w.d.layers.first().image != im)
+    return 216;
+  {
+    QFile legacy(base + "-legacy.dstudio");
+    if (!legacy.open(QIODevice::WriteOnly) || !Preview::write(legacy, im))
+      return 224;
+    QDataStream out(&legacy);
+    out.setVersion(QDataStream::Qt_6_0);
+    QImage edits(im.size(), QImage::Format_ARGB32_Premultiplied);
+    edits.fill(Qt::transparent);
+    edits.setPixel(0, 0, qRgb(255, 255, 255));
+    out << im << im.rect() << im.size() << 0 << false << false << defaults()
+        << edits << edits << false << true << QString() << QImage() << QImage();
+    legacy.close();
+    w.load(legacy.fileName());
+    wait();
+    if (w.d.layers.size() != 3 || w.d.layers[1].visible || !w.d.layers.last().visible ||
+        w.d.layers.last().paint != edits || c->f.adjusted.constScanLine(0)[0] != 255)
+      return 225;
+  }
+  for (int width : {600, 1024, 1280}) {
+    w.resize(width, 700);
+    for (auto action : w.toolActions) {
+      action->trigger();
+      QApplication::processEvents();
+      if (w.top->height() != toolbarHeight || w.views->button(0)->height() != Studio::controlHeight)
+        return 203;
+      if (c->painting() && (w.toolScroll->horizontalScrollBar()->maximum() > 0) !=
+                               w.nextOptions->isVisible())
+        return 204;
+    }
+  }
   return 0;
 }
 class StudioApplication : public QApplication {
